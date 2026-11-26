@@ -22,6 +22,11 @@ use std::{
 pub const BACKEND_NAME: &str = "openflowlm-cpp-reference";
 const BRIDGE_SOURCE: &[u8] = include_bytes!("../../../benchmarks/reference/bridge.cpp");
 pub const ENGINE_TREE_SHA256: &str = env!("PHLEGM_ENGINE_TREE_SHA256");
+/// Rows a protocol 2 verify pass may carry: the emitted token plus up to 15 drafts.
+pub const MAX_VERIFY_WIDTH: u64 = 16;
+/// A reply's logits: up to MAX_VERIFY_WIDTH rows of a vocabulary of up to 512Ki tokens, or an Inkling 2 long
+/// verify pass of up to 64 rows of its 200,058-token vocabulary (51.2 MB).
+const MAX_LOGIT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -325,8 +330,8 @@ impl Process {
                         .map_err(|e| format!("invalid reference reply: {e}"))
                         .and_then(|value| {
                             let n = value.get("logits_f32_le_bytes").and_then(Value::as_u64).unwrap_or(0);
-                            if n > MAX_LOGITS_BYTES {
-                                return Err("reference logits exceed 64 MB".to_string());
+                            if n > MAX_LOGIT_BYTES {
+                                return Err(format!("reference logits exceed {MAX_LOGIT_BYTES} bytes"));
                             }
                             let mut payload = vec![0u8; n as usize];
                             reader
@@ -780,7 +785,6 @@ mod tests {
 }
 
 /// Bounds one reply's logits; a 64-row long verify pass of a 200K vocabulary is 51 MB.
-const MAX_LOGITS_BYTES: u64 = 64_000_000;
 
 /// Resident generation backend using the same verified C++ bridge as Phlegm Bench.
 /// Rust owns sampling and the device lock; the C++ child owns XRT resources.
@@ -904,7 +908,7 @@ impl NpuBackend {
             .filter(|_| reuse)
             .map(|n| n > 0);
         let dspark = process.protocol == 2 && hello["draft"]["method"] == "dspark";
-        let verify_limit = if dspark { 8 } else { 4 };
+        let verify_limit = if dspark { 8 } else { MAX_VERIFY_WIDTH };
         let verify_width = if process.protocol == 2 {
             hello["verify_width"].as_u64().unwrap_or(0).min(verify_limit) as usize
         } else { 0 };
@@ -919,7 +923,7 @@ impl NpuBackend {
             .flatten()
             .map(|(min, max)| (min as usize, max.min(256) as usize))
             .filter(|&(min, max)| min >= 2 && min <= max && max > verify_width
-                && (max * real_vocab * 4) as u64 <= MAX_LOGITS_BYTES);
+                && (max * real_vocab * 4) as u64 <= MAX_LOGIT_BYTES);
         Ok(Self {
             verify_width,
             long_verify,
