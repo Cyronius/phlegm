@@ -1,7 +1,9 @@
 //! Protocol 2 client and verified row walk. The bridge owns all tentative state.
 use super::*;
 use crate::backend::TokenEvent;
-use crate::speculative::{Bridge, Draft, Drafter, Lookup, SpecPolicy, SpeculativeMode};
+use crate::speculative::{
+    Bridge, Draft, DraftPolicy, Drafter, LongLookup, LongPolicy, Lookup, SpecPolicy, SpeculativeMode,
+};
 use std::ops::ControlFlow;
 
 impl NpuBackend {
@@ -14,7 +16,7 @@ impl NpuBackend {
             return Ok(None);
         }
         match mode {
-            SpeculativeMode::Mtp if self.draft_max == 0 => {
+            SpeculativeMode::Mtp if self.draft_max == 0 || self.dspark => {
                 Err("mtp speculative decoding requires a bridge MTP drafter (P4 stage 4)".into())
             }
             SpeculativeMode::Mtp => Ok(Some(Box::new(Bridge {
@@ -23,6 +25,7 @@ impl NpuBackend {
             SpeculativeMode::Auto if self.draft_max > 0 => Ok(Some(Box::new(Bridge {
                 max: self.draft_max,
             }))),
+            _ if self.long_verify.is_some() => Ok(Some(Box::new(LongLookup))),
             _ => Ok(Some(Box::new(Lookup::default()))),
         }
     }
@@ -54,7 +57,16 @@ impl NpuBackend {
         history.push(first);
         sample_history.push(i64::from(first));
         let mut emitted = 1;
-        let mut policy = SpecPolicy::new(self.verify_width);
+        let width = if self.dspark && params.speculative == SpeculativeMode::Lookup {
+            self.verify_width.min(4)
+        } else {
+            self.verify_width
+        };
+        let mut policy: Box<dyn DraftPolicy> = match self.long_verify {
+            Some((min, max)) if self.draft_max == 0 => Box::new(LongPolicy::new(min, max)),
+            _ => Box::new(SpecPolicy::new(width)),
+        };
+        let (mut cycles, mut proposed, mut matched) = (0usize, 0usize, 0usize);
         while emitted < params.max_tokens {
             let remaining = params.max_tokens - emitted;
             let room = self.context_capacity - self.context.len();
@@ -73,6 +85,9 @@ impl NpuBackend {
                 Draft::Bridge(n) => {
                     bridge_drafts = n.min(k);
                 }
+            }
+            if tokens.len() - 1 < policy.min_draft() {
+                tokens.truncate(1);
             }
             // Take before *every* mutating command. A failed/invalid reply must
             // never leave a reusable prefix or mark pointing at uncertain state.
@@ -153,9 +168,15 @@ impl NpuBackend {
                 return Err(e);
             }
             policy.observe(drafted, accepted);
+            cycles += 1;
+            proposed += drafted;
+            matched += accepted;
             if done {
                 break;
             }
+        }
+        if std::env::var("PHLEGM_SPEC_STATS").as_deref() == Ok("1") {
+            eprintln!("phlegm: speculation cycles={cycles} drafted={proposed} accepted={matched} emitted={emitted}");
         }
         Ok(())
     }

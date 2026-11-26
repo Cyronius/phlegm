@@ -70,8 +70,13 @@ if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Cannot 
 $status = & git -c "safe.directory=$($ReferenceRoot.Replace('\', '/'))" -C $ReferenceRoot status --porcelain --untracked-files=no
 if ($LASTEXITCODE -ne 0) { throw 'Cannot read reference engine Git status' }
 $dirty = -not [string]::IsNullOrWhiteSpace(($status -join "`n"))
-$sources = @('core.cpp', 'block_host.cpp', 'pools.cpp', 'manifest.cpp', 'q4nx_file.cpp', 'gguf_file.cpp') |
-    ForEach-Object { '"' + (Join-Path $engine $_) + '"' }
+$sourceNames = @('core.cpp', 'block_host.cpp', 'pools.cpp', 'manifest.cpp', 'q4nx_file.cpp', 'gguf_file.cpp')
+if (Test-Path -LiteralPath "$engine/inkling2_npu.hpp") { $sourceNames += @('inkling2_host.cpp', 'inkling2_npu.cpp') }
+if (Test-Path -LiteralPath "$engine/inkling2_dspark.hpp") { $sourceNames += 'inkling2_dspark.cpp' }
+if (Test-Path -LiteralPath "$engine/vision/inkling2_vision_npu.hpp") {
+    $sourceNames += @('vision/inkling2_vision.cpp', 'vision/inkling2_vision_npu.cpp', 'vision/vit.cpp')
+}
+$sources = $sourceNames | ForEach-Object { '"' + (Join-Path $engine $_) + '"' }
 $compile = @"
 @echo off
 set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%"
@@ -89,7 +94,7 @@ try {
 } finally { Pop-Location }
 if ((ManifestHash (SourceFiles)) -ne $sourceHash) { throw 'Build inputs changed during compilation; rebuild required' }
 $build = [ordered]@{
-    protocol = 1
+    protocol = $(if (Test-Path -LiteralPath "$engine/inkling2_npu.hpp") { 2 } else { 1 })
     engine = 'openflowlm-cpp-reference'
     source_commit = $commit.Trim()
     source_dirty = $dirty

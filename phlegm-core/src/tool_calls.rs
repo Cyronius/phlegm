@@ -9,11 +9,21 @@ pub enum Format {
     Hy,
     Lfm,
     Harmony,
+    Inkling,
 }
+const INKLING_MODEL: &str = "<|message_model|>";
+const INKLING_THINK: &str = "<|content_thinking|>";
+const INKLING_TEXT: &str = "<|content_text|>";
+const INKLING_INVOKE: &str = "<|content_invoke_tool_json|>";
+const INKLING_END: &str = "<|end_message|>";
+const INKLING_STOP: &str = "<|content_model_end_sampling|>";
+
 impl Format {
     pub fn of(template: &str) -> Option<Self> {
         if template.contains("<|channel|>") {
             Some(Self::Harmony)
+        } else if template.contains(INKLING_MODEL) && template.contains(INKLING_INVOKE) {
+            Some(Self::Inkling)
         } else if template.contains("<|tool_call_start|>") {
             Some(Self::Lfm)
         } else if template.contains("<|tool_call>") {
@@ -31,6 +41,9 @@ impl Format {
     /// Text safe to stream before the first possible call. After a complete
     /// marker, buffer through final validation so malformed calls remain text.
     pub fn stream_prefix(self, text: &str) -> &str {
+        if self == Self::Inkling {
+            return &text[..inkling_tool_offset(text).unwrap_or(text.len())];
+        }
         if self == Self::Harmony {
             // Headers can put the recipient before or after the channel. Hold
             // an unfinished header until its message delimiter resolves it.
@@ -56,7 +69,7 @@ impl Format {
             Self::Hy => &["<tool_calls>", "<｜tool▁calls▁begin｜>"],
             // The installed LFM model also emits bare function lists.
             Self::Lfm => &["<|tool_call_start|>", "["],
-            Self::Harmony => unreachable!(),
+            Self::Harmony | Self::Inkling => unreachable!(),
         };
         if let Some(at) = markers.iter().filter_map(|m| text.find(m)).min() {
             return &text[..at];
@@ -75,6 +88,7 @@ impl Format {
     pub fn parse(self, text: &str) -> Parsed {
         let parsed = match self {
             Self::Harmony => harmony(text),
+            Self::Inkling => inkling(text),
             Self::Lfm if !text.contains("<|tool_call_start|>") => text.rfind('[').and_then(|at| {
                 lfm(text[at..].trim()).map(|calls| Parsed {
                     content: text[..at].into(),
@@ -88,7 +102,7 @@ impl Format {
                     Self::Gemma => ("<|tool_call>", "<tool_call|>"),
                     Self::Hy => ("<tool_calls>", "</tool_calls>"),
                     Self::Lfm => ("<|tool_call_start|>", "<|tool_call_end|>"),
-                    Self::Harmony => unreachable!(),
+                    Self::Harmony | Self::Inkling => unreachable!(),
                 };
                 blocks(text, open, close, |body| match self {
                     Self::Function => function(body).map(|c| vec![c]),
@@ -122,6 +136,56 @@ fn call(name: &str, args: Value) -> Option<Value> {
     }
     Some(json!({"type":"function", "function":{"name":name,"arguments":args.to_string()}}))
 }
+
+// A named assistant frame follows the reasoning and text frames. Hold the
+// header while its kind is still unknown, so a tool name never streams as text.
+fn inkling_tool_offset(text: &str) -> Option<usize> {
+    let mut rest = text;
+    loop {
+        let frame = rest.trim_start();
+        if !frame.is_empty() && INKLING_MODEL.starts_with(frame) {
+            return Some(text.len() - frame.len());
+        }
+        let payload = frame.strip_prefix(INKLING_MODEL)?;
+        if let Some(body) = payload
+            .strip_prefix(INKLING_THINK)
+            .or_else(|| payload.strip_prefix(INKLING_TEXT))
+        {
+            rest = body.split_once(INKLING_END)?.1;
+        } else {
+            return Some(text.len() - frame.len());
+        }
+    }
+}
+
+fn inkling(text: &str) -> Option<Parsed> {
+    let start = inkling_tool_offset(text)?;
+    let mut rest = &text[start..];
+    let mut calls = vec![];
+    while let Some(frame) = rest.trim_start().strip_prefix(INKLING_MODEL) {
+        let (recipient, body) = frame.split_once(INKLING_INVOKE)?;
+        // Consume JSON before checking the frame terminator. String arguments
+        // can include the literal spelling of the terminator.
+        let mut values = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+        let data = values.next()?.ok()?;
+        let name = data.get("name")?.as_str()?;
+        if name != recipient {
+            return None;
+        }
+        let args = data.get("args")?.clone();
+        rest = body[values.byte_offset()..]
+            .trim_start()
+            .strip_prefix(INKLING_END)?;
+        calls.push(call(name, args)?);
+    }
+    if calls.is_empty() || !matches!(rest.trim(), "" | INKLING_STOP) {
+        return None;
+    }
+    let mut content = text[..start].to_owned();
+    content.push_str(rest);
+    Some(Parsed { content, calls })
+}
+
 fn blocks(
     text: &str,
     open: &str,
@@ -729,6 +793,45 @@ mod tests {
             assert!(p.calls.is_empty());
         }
     }
+    #[test]
+    fn inkling_holds_named_frames_and_preserves_json_arguments() {
+        let prelude = format!(
+            "{INKLING_MODEL}{INKLING_THINK}Plan.{INKLING_END}\
+             {INKLING_MODEL}{INKLING_TEXT}One moment.{INKLING_END}"
+        );
+        let first = format!(
+            r#"{INKLING_MODEL}lookup{INKLING_INVOKE}{{"name":"lookup","args":{{"key":"{INKLING_END}☑"}}}}{INKLING_END}"#
+        );
+        let second = format!(
+            r#"{INKLING_MODEL}finish{INKLING_INVOKE}{{"name":"finish","args":{{}}}}{INKLING_END}"#
+        );
+        let format = Format::of(&format!("{INKLING_MODEL}{INKLING_INVOKE}")).unwrap();
+        assert_eq!(format, Format::Inkling);
+        let text = format!("{prelude}{first}{second}");
+        for (at, _) in text.char_indices().filter(|(at, _)| *at >= prelude.len()) {
+            assert_eq!(format.stream_prefix(&text[..at]), prelude);
+        }
+        let parsed = format.parse(&text);
+        assert_eq!(parsed.content, prelude);
+        assert_eq!(parsed.calls.len(), 2);
+        assert_eq!(parsed.calls[0]["function"]["name"], "lookup");
+        assert_eq!(
+            serde_json::from_str::<Value>(parsed.calls[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap(),
+            json!({"key": format!("{INKLING_END}☑")})
+        );
+        assert_eq!(parsed.calls[1]["function"]["name"], "finish");
+        for invalid in [
+            format!("{prelude}{}", first.replace("\"lookup\"", "\"other\"")),
+            format!("{prelude}{}", first.strip_suffix(INKLING_END).unwrap()),
+            format!("{prelude}{first}<|message"),
+        ] {
+            let parsed = format.parse(&invalid);
+            assert!(parsed.calls.is_empty());
+            assert_eq!(parsed.content, invalid);
+        }
+    }
+
     #[test]
     fn unquoted_xml_arguments_keep_declared_string_types() {
         let tools=Tools::from_request(&json!({"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string"},"n":{"type":"integer"}}}}}]})).unwrap();

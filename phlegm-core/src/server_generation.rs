@@ -352,6 +352,7 @@ pub(super) fn respond(
     request: Request,
     state: &Arc<ServerState>,
     prompt: Vec<u32>,
+    images: Vec<crate::backend::PromptImage>,
     mut params: GenParams,
     model: String,
     reasoning: Option<Reasoning>,
@@ -444,7 +445,7 @@ pub(super) fn respond(
     };
     let (result, cached) = {
         let mut backend = state.backend.lock().unwrap();
-        let result = backend.generate(&prompt, &mut params, &mut |event| {
+        let result = backend.generate_with_images(&prompt, &images, &mut params, &mut |event| {
             ids.push(event.id);
             let result = (|| -> Result<(), String> {
                 if let Some(l) = logs.as_mut() {

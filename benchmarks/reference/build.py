@@ -130,6 +130,12 @@ def main():
     sources = [engine / name for name in (
         "core.cpp", "block_host.cpp", "pools.cpp", "manifest.cpp",
         "q4nx_file.cpp", "gguf_file.cpp")]
+    if (engine / "inkling2_npu.hpp").is_file():
+        sources.extend(engine / name for name in ("inkling2_host.cpp", "inkling2_npu.cpp"))
+    if (engine / "inkling2_dspark.hpp").is_file():
+        sources.append(engine / "inkling2_dspark.cpp")
+        if (engine / "vision/inkling2_vision_npu.hpp").is_file():
+            sources.extend(engine / "vision" / name for name in ("inkling2_vision.cpp", "inkling2_vision_npu.cpp", "vit.cpp"))
     helper = kernels / "open_kernels/harness/stream_patch.hpp"
     for path in [adapter, *sources, helper, xrt_lib,
                  xrt_include / "xrt/xrt_device.h",
@@ -190,7 +196,7 @@ def main():
     commands.append(command)
     if inputs() != before or git_state(root) != state:
         raise RuntimeError("Build inputs changed during compilation; rebuild required")
-    build = dict(protocol=1, engine="openflowlm-cpp-reference",
+    build = dict(protocol=2 if (engine / "inkling2_npu.hpp").is_file() else 1, engine="openflowlm-cpp-reference",
                  source_commit=state[0], source_dirty=state[1],
                  engine_tree_sha256=tree, release_tag=release_tag,
                  xrt_rpath=rpath,

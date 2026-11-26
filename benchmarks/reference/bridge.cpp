@@ -1,11 +1,24 @@
 // Temporary process adapter over the externally supplied OpenFlowLM C++ Core.
 // No copy of that engine is vendored here. See README.md for build provenance.
 #include "open_qwen36/core.hpp"
+#if __has_include("open_qwen36/inkling2_npu.hpp")
+#include "open_qwen36/inkling2_npu.hpp"
+#define PHLEGM_INKLING2 1
+#if __has_include("open_qwen36/inkling2_dspark.hpp")
+#include "open_qwen36/inkling2_dspark.hpp"
+#define PHLEGM_INKLING2_DSPARK 1
+#endif
+#if __has_include("open_qwen36/vision/inkling2_vision_npu.hpp")
+#include "open_qwen36/vision/inkling2_vision_npu.hpp"
+#define PHLEGM_INKLING2_VISION 1
+#endif
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -28,9 +41,7 @@ static void reply(json value) {
     value["ok"] = true;
     std::cout << value.dump() << '\n' << std::flush;
 }
-static int greedy(const Core& core) {
-    const auto& logits = core.logits();
-    const size_t n = core.real_vocab();
+static int greedy(const std::vector<float>& logits, size_t n) {
     if (!n || logits.size() < n) throw std::runtime_error("incomplete logits");
     size_t best = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -39,6 +50,7 @@ static int greedy(const Core& core) {
     }
     return static_cast<int>(best);
 }
+static int greedy(const Core& core) { return greedy(core.logits(), core.real_vocab()); }
 static std::vector<int> prompt_ids(const json& request, const Core& core) {
     const auto ids = request.at("prompt").get<std::vector<int>>();
     if (ids.empty() || ids.size() > core.max_ctx()) throw std::runtime_error("prompt must fit the context capacity");
@@ -110,9 +122,7 @@ static int prefill(Core& core, const std::vector<int>& ids, const std::string& r
 }
 // Logits follow their reply line as raw binary32 bytes ("logits_f32_le_bytes" of them, little
 // endian: the bridge builds only for x86-64), not as 1.3 MB of text inside the JSON.
-static void reply_logits(json value, const Core& core) {
-    const auto& logits = core.logits();
-    const size_t n = core.real_vocab();
+static void reply_logits(json value, const std::vector<float>& logits, size_t n) {
     if (!n || logits.size() < n) throw std::runtime_error("incomplete logits");
     for (size_t i = 0; i < n; ++i)
         if (!std::isfinite(logits[i])) throw std::runtime_error("nonfinite logits");
@@ -125,6 +135,267 @@ static void reply_logits(json value, const Core& core) {
     std::cout.write(reinterpret_cast<const char*>(logits.data()), static_cast<std::streamsize>(n * sizeof(float)));
     std::cout.flush();
 }
+static void reply_logits(json value, const Core& core) {
+    reply_logits(std::move(value), core.logits(), core.real_vocab());
+}
+
+template <typename Prefill, typename Decode>
+static void trial(const json& request, const std::vector<int>& ids, bool survey, size_t capacity,
+                  size_t vocab, Prefill prefill, Decode decode) {
+    const auto forced = survey ? request.at("decode_tokens").get<std::vector<int>>() : std::vector<int>{};
+    for (int token : forced)
+        if (token < 0 || static_cast<size_t>(token) >= vocab)
+            throw std::runtime_error("survey decode token outside the model vocabulary");
+    const size_t outputs = survey ? forced.size() + 1 : request.at("output_tokens").get<size_t>();
+    if (outputs < 2 || outputs > 4096 || ids.size() + outputs - 1 > capacity)
+        throw std::runtime_error("invalid output length or insufficient context capacity");
+    std::vector<double> latencies;
+    latencies.reserve(outputs - 1);
+    std::vector<int> greedy_tokens;
+    if (survey) greedy_tokens.reserve(outputs);
+    const auto start = Clock::now();
+    int previous = prefill();
+    const double prefill_ms = elapsed(start);
+    if (survey) greedy_tokens.push_back(previous);
+    const auto decode_start = Clock::now();
+    for (size_t step = 1; step < outputs; ++step) {
+        const auto token_start = Clock::now();
+        previous = decode(survey ? forced[step - 1] : previous);
+        latencies.push_back(elapsed(token_start));
+        if (survey) greedy_tokens.push_back(previous);
+    }
+    const double decode_ms = elapsed(decode_start);
+    json result = {{"prompt_tokens", ids.size()}, {"output_tokens", outputs}, {"decode_steps", latencies.size()},
+        {"sample", {{"prefill_ms", prefill_ms}, {"decode_ms", decode_ms}, {"decode_token_ms", latencies}}}};
+    if (survey) {
+        result["survey_protocol"] = "phlegm-engine-survey-v1";
+        result["greedy_tokens"] = greedy_tokens;
+    }
+    reply(std::move(result));
+}
+
+#ifdef PHLEGM_INKLING2
+class Inkling2Session {
+public:
+    Inkling2Session(const CoreConfig& config, const std::string& route, const json& manifest)
+        : capacity_(config.max_ctx), chunk_(block_size(route, config.prefill_mode)),
+          model_((std::filesystem::path(config.model_dir) / "model.gguf").string(), capacity_,
+                 open_qwen36::make_inkling2_npu_experts(config.kernel_dir, config.timeout_ms)) {
+#ifdef PHLEGM_INKLING2_VISION
+        const auto mmproj = std::filesystem::path(config.model_dir) / "mmproj.gguf";
+        const auto abi = manifest.value("abi", std::string{});
+        if ((abi == "inkling2-routed-v9" || abi == "inkling2-routed-v10" || abi == "inkling2-routed-v11") &&
+            std::filesystem::is_regular_file(mmproj)) {
+            mmproj_ = mmproj.string();
+            kernel_dir_ = config.kernel_dir;
+            timeout_ms_ = config.timeout_ms;
+        }
+#endif
+#ifdef PHLEGM_INKLING2_DSPARK
+        const auto draft = std::filesystem::path(config.model_dir) / "dspark.gguf";
+        if (can_verify() && std::filesystem::is_regular_file(draft)) draft_path_ = draft.string();
+#endif
+    }
+
+    void ready(const std::string& device) const {
+        json info = {{"device", device}, {"context_capacity", capacity_}, {"real_vocab", vocab},
+                     {"layers", open_qwen36::Inkling2Host::layer_count}, {"weights_file", "model.gguf"},
+                     {"prefill_chunk", chunk_}, {"prefill_route", chunk_ == 1 ? "sequential" : "layer-major"},
+                     {"prefill_device", chunk_ == 1 || model_.block_experts_available() ? "mixed" : "host"}};
+#ifdef PHLEGM_INKLING2_VISION
+        if (!mmproj_.empty()) info["image_placeholder"] = 200054;
+#endif
+        if (can_verify()) info["verify_width"] = draft_path_.empty() ? lookup_width : draft_width;
+        if (!draft_path_.empty()) info["draft"] = {{"method", "dspark"}, {"max", draft_width - 1}};
+        // Below 16 rows a block-route pass costs more than the decode tokens it can save.
+        if (can_verify() && draft_path_.empty()) info["long_verify"] = {{"max_rows", wide_width}, {"min_rows", 16}};
+        reply(std::move(info));
+    }
+
+    void request(const std::string& command, const json& req) {
+        if (command == "reset") {
+            reset(req.value("dspark", false));
+            reply({});
+#ifdef PHLEGM_INKLING2_VISION
+        } else if (command == "encode_image") {
+            encode_image(req);
+        } else if (command == "prefill_image_chunk") {
+            prefill_image(req);
+#endif
+        } else if (command == "verify_logits") {
+            if (!can_verify() || req.value("accept", 0) != 0)
+                throw std::runtime_error("unsupported Inkling 2 verify request");
+            auto tokens = req.at("tokens").get<std::vector<int>>();
+            const auto draft_count = req.value("draft", size_t{0});
+            if (tokens.empty() || tokens.size() > (capture() ? draft_width : wide_width))
+                throw std::runtime_error("invalid verify width");
+            if (draft_count) {
+#ifdef PHLEGM_INKLING2_DSPARK
+                if (!draft_ || tokens.size() != 1 || draft_->position() != model_.position())
+                    throw std::runtime_error("DSpark requires an aligned prefix and one anchor");
+                const auto proposals = draft_->propose(tokens.front(), draft_count);
+                tokens.insert(tokens.end(), proposals.begin(), proposals.end());
+#else
+                throw std::runtime_error("this bridge was built without DSpark");
+#endif
+            }
+            const auto logits = model_.verify(tokens, capture());
+            reply_logits({{"position", model_.position()}, {"rows", tokens.size()}, {"tokens", tokens}},
+                         logits, tokens.size() * vocab);
+        } else if (command == "accept") {
+            const auto accepted = req.at("n").get<size_t>();
+            model_.accept(accepted);
+            append_draft(accepted);
+            reply({{"position", model_.position()}});
+        } else if (command == "prefill_chunk") {
+            const auto ids = req.at("prompt").get<std::vector<int>>();
+            if (ids.empty() || ids.size() > chunk_) throw std::runtime_error("invalid Inkling 2 prefill chunk");
+            append(ids, false);
+            reply({{"position", model_.position()}});
+        } else if (command == "prefill" || command == "prefill_logits") {
+            respond(prefill(req.at("prompt").get<std::vector<int>>()), command == "prefill_logits");
+        } else if (command == "decode" || command == "decode_logits") {
+            respond(append({req.at("token").get<int>()}, true), command == "decode_logits");
+        } else if (command == "trial" || command == "survey_trial") {
+            const auto ids = req.at("prompt").get<std::vector<int>>();
+            reset(false);
+            trial(req, ids, command == "survey_trial", capacity_, vocab,
+                  [&] { return greedy(prefill(ids), vocab); },
+                  [&](int token) { return greedy(model_.append({token}), vocab); });
+        } else {
+            throw std::runtime_error("unsupported Inkling 2 command");
+        }
+    }
+
+private:
+    static constexpr size_t vocab = open_qwen36::Inkling2Host::vocabulary_size;
+    static constexpr size_t lookup_width = 4;
+    static constexpr size_t draft_width = open_qwen36::Inkling2Host::verify_limit;
+    static constexpr size_t wide_width = open_qwen36::Inkling2Host::wide_verify_limit;
+    static_assert(lookup_width <= draft_width);
+    size_t capacity_, chunk_;
+    open_qwen36::Inkling2Host model_;
+    std::string draft_path_;
+#ifdef PHLEGM_INKLING2_DSPARK
+    std::unique_ptr<open_qwen36::Inkling2Dspark> draft_;
+    std::vector<float> draft_features_;
+#endif
+#ifdef PHLEGM_INKLING2_VISION
+    std::string mmproj_, kernel_dir_;
+    unsigned timeout_ms_ = 0;
+    std::unique_ptr<open_qwen36::vision::Inkling2Vision> vision_;
+    std::vector<float> image_;
+    size_t image_at_ = 0;
+    static constexpr size_t image_width = open_qwen36::Inkling2Host::embedding_width;
+
+    void encode_image(const json& req) {
+        if (mmproj_.empty()) throw std::runtime_error("vision requires an Inkling 2 vision bundle and mmproj.gguf");
+        if (!image_.empty()) throw std::runtime_error("previous image prefill is incomplete");
+        const int width = req.at("width").get<int>(), height = req.at("height").get<int>();
+        if (width < 40 || width > 4096 || height < 40 || height > 4096)
+            throw std::runtime_error("image sides must be 40–4096 pixels");
+        const size_t rows = static_cast<size_t>((width + 39) / 40) * ((height + 39) / 40);
+        if (rows > capacity_ - model_.position()) throw std::runtime_error("image exceeds context capacity");
+        std::vector<uint8_t> rgb(static_cast<size_t>(width) * height * 3);
+        if (!std::cin.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size())))
+            throw std::runtime_error("incomplete RGB input");
+        if (!vision_) {
+            auto backend = open_qwen36::vision::make_inkling2_vision_npu(kernel_dir_, timeout_ms_);
+            if (!backend) throw std::runtime_error("missing Inkling 2 vision backend");
+            vision_ = std::make_unique<open_qwen36::vision::Inkling2Vision>(mmproj_, std::move(backend));
+        }
+        image_ = vision_->encode(rgb, width, height);
+        if (image_.size() != rows * image_width) throw std::runtime_error("image encoder returned unexpected rows");
+        image_at_ = 0;
+        reply({{"image_rows", rows}});
+    }
+
+    void prefill_image(const json& req) {
+        const auto rows = req.at("rows").get<size_t>();
+        const size_t remain = (image_.size() - image_at_) / image_width;
+        if (!rows || rows > chunk_ || rows > remain) throw std::runtime_error("invalid image prefill block");
+        const bool want = req.value("want_logits", false);
+        const size_t end = image_at_ + rows * image_width;
+        std::vector<float> block(image_.begin() + image_at_, image_.begin() + end);
+        const auto logits = model_.append_embeddings(std::move(block), want, {}, capture());
+        append_draft(rows);
+        image_at_ = end;
+        if (image_at_ == image_.size()) {
+            image_.clear();
+            image_at_ = 0;
+        }
+        json ack = {{"position", model_.position()}};
+        if (want) reply_logits(std::move(ack), logits, vocab);
+        else reply(std::move(ack));
+    }
+#endif
+
+    bool can_verify() const { return chunk_ >= lookup_width && model_.block_experts_available(); }
+
+    void reset(bool prepare_draft) {
+        if (prepare_draft && draft_path_.empty()) throw std::runtime_error("DSpark requires dspark.gguf and block verify");
+#ifdef PHLEGM_INKLING2_DSPARK
+        if (!prepare_draft) draft_.reset();
+        else if (draft_) draft_->reset();
+        else draft_ = std::make_unique<open_qwen36::Inkling2Dspark>(draft_path_, model_.weights(), capacity_);
+        draft_features_.clear();
+#endif
+        model_.reset();
+#ifdef PHLEGM_INKLING2_VISION
+        image_.clear();
+        image_at_ = 0;
+#endif
+    }
+
+    std::vector<float>* capture() {
+#ifdef PHLEGM_INKLING2_DSPARK
+        if (draft_) return &draft_features_;
+#endif
+        return nullptr;
+    }
+
+    void append_draft(size_t count) {
+#ifdef PHLEGM_INKLING2_DSPARK
+        if (draft_) {
+            draft_->append(draft_features_, count);
+            draft_features_.clear();
+        }
+#else
+        (void)count;
+#endif
+    }
+
+    std::vector<float> append(const std::vector<int>& ids, bool want_logits) {
+        auto logits = model_.append(ids, want_logits, {}, capture());
+        append_draft(ids.size());
+        return logits;
+    }
+
+    static size_t block_size(const std::string& route, const std::string& mode) {
+        if (mode != "lean" && mode != "fast") throw std::runtime_error("unsupported Inkling 2 prefill mode");
+        if (route == "sequential") return 1;
+        if (route != "auto" && route != "block") throw std::runtime_error("unsupported Inkling 2 prefill route");
+        return mode == "lean" ? 64 : 256;
+    }
+
+    std::vector<float> prefill(const std::vector<int>& ids) {
+        if (ids.empty() || ids.size() > capacity_ - model_.position())
+            throw std::runtime_error("prompt must fit the context capacity");
+        std::vector<float> logits;
+        for (size_t at = 0; at < ids.size();) {
+            const size_t end = std::min(at + chunk_, ids.size());
+            logits = append(std::vector<int>(ids.begin() + at, ids.begin() + end), end == ids.size());
+            at = end;
+        }
+        return logits;
+    }
+
+    static void respond(const std::vector<float>& logits, bool want_logits) {
+        if (want_logits) reply_logits({}, logits, vocab);
+        else reply({{"token", greedy(logits, vocab)}});
+    }
+};
+#endif
 
 int main() {
     // Rust owns this process and its device lock. Exit without XRT destruction:
@@ -132,21 +403,35 @@ int main() {
     // The OS releases all process-owned device resources on exit.
     std::unique_ptr<xrt::device> device;
     std::unique_ptr<Core> core;
+#ifdef PHLEGM_INKLING2
+    std::unique_ptr<Inkling2Session> inkling2;
+    constexpr size_t inkling_request_limit = 8'000'000;
+#endif
     std::string route;
     Mark mark;
 #ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);    // image requests can carry RGB bytes
     _setmode(_fileno(stdout), _O_BINARY);  // the logits are raw bytes
 #endif
-    reply({{"protocol", 1}, {"engine", "openflowlm-cpp-reference"}});
+#ifdef PHLEGM_INKLING2
+    constexpr int protocol = 2;
+#else
+    constexpr int protocol = 1;
+#endif
+    reply({{"protocol", protocol}, {"engine", "openflowlm-cpp-reference"}});
     try {
         std::string line;
         while (std::getline(std::cin, line)) {
-            if (line.size() > 1'000'000) throw std::runtime_error("request exceeds 1 MB");
+            size_t request_limit = 1'000'000;
+#ifdef PHLEGM_INKLING2
+            if (inkling2) request_limit = inkling_request_limit;
+#endif
+            if (line.size() > request_limit) throw std::runtime_error("request exceeds the bridge limit");
             const json request = json::parse(line);
             const std::string command = request.at("command").get<std::string>();
             if (command == "quit") { reply({}); std::_Exit(0); }
             if (command == "init") {
-                if (core) throw std::runtime_error("engine already loaded");
+                if (device) throw std::runtime_error("engine already loaded");
                 CoreConfig config;
                 config.model_dir = request.at("model_dir").get<std::string>();
                 config.kernel_dir = request.at("kernel_dir").get<std::string>();
@@ -154,6 +439,20 @@ int main() {
                 config.timeout_ms = request.at("dispatch_timeout_ms").get<unsigned>();
                 config.prefill_mode = request.at("prefill_mode").get<std::string>();
                 config.verbose = false;
+                const auto wanted = request.at("prefill_route").get<std::string>();
+#ifdef PHLEGM_INKLING2
+                std::ifstream kernel_manifest(std::filesystem::path(config.kernel_dir) / "manifest.json");
+                if (!kernel_manifest) throw std::runtime_error("missing kernel manifest.json");
+                const auto manifest = json::parse(kernel_manifest);
+                if (manifest.value("family", std::string{}) == "inkling2") {
+                    if (config.max_ctx < 2 || config.max_ctx > open_qwen36::Inkling2Host::max_context || !config.timeout_ms)
+                        throw std::runtime_error("invalid Inkling 2 context capacity or dispatch timeout");
+                    device = std::make_unique<xrt::device>(0u);
+                    inkling2 = std::make_unique<Inkling2Session>(config, wanted, manifest);
+                    inkling2->ready(device->get_info<xrt::info::device::name>());
+                    continue;
+                }
+#endif
                 if (config.max_ctx < 2 || config.max_ctx > 131072 || !config.timeout_ms)
                     throw std::runtime_error("invalid context capacity or dispatch timeout");
                 if (!std::filesystem::is_regular_file(std::filesystem::path(config.kernel_dir) / "manifest.json"))
@@ -165,7 +464,6 @@ int main() {
                 core = std::make_unique<Core>(config, device.get());
                 core->set_decode_route("npu");
                 core->load_weights();
-                const auto wanted = request.at("prefill_route").get<std::string>();
                 if (wanted == "sequential") route = "sequential";
                 else if (wanted == "auto") route = core->layer_major_ok() ? "layer-major" : (core->gemm_block_t() ? "gemm-block" : "sequential");
                 else if (wanted == "block" && core->gemm_block_t()) route = "gemm-block";
@@ -177,6 +475,9 @@ int main() {
                     {"recurrent_layers", recurrent_layers(*core)}});
                 continue;
             }
+#ifdef PHLEGM_INKLING2
+            if (inkling2) { inkling2->request(command, request); continue; }
+#endif
             if (!core) throw std::runtime_error("init is required before inference");
             if (command == "reset") { core->reset(); mark.valid = false; reply({}); }
             else if (command == "rewind") {
@@ -218,40 +519,11 @@ int main() {
                 reply_logits(json::object(), *core);
             } else if (command == "trial" || command == "survey_trial") {
                 const auto ids = prompt_ids(request, *core);
-                const bool survey = command == "survey_trial";
-                const auto forced = survey ? request.at("decode_tokens").get<std::vector<int>>() : std::vector<int>{};
-                for (int token : forced)
-                    if (token < 0 || static_cast<size_t>(token) >= core->real_vocab())
-                        throw std::runtime_error("survey decode token outside the model vocabulary");
-                const size_t outputs = survey ? forced.size() + 1 : request.at("output_tokens").get<size_t>();
-                if (outputs < 2 || outputs > 4096 || ids.size() + outputs - 1 > core->max_ctx())
-                    throw std::runtime_error("invalid output length or insufficient context capacity");
-                std::vector<double> latencies;
-                latencies.reserve(outputs - 1);
-                std::vector<int> greedy_tokens;
-                if (survey) greedy_tokens.reserve(outputs);
                 core->reset();                 // excluded; a trial never reuses a prompt
                 mark.valid = false;
-                const auto start = Clock::now();
-                int previous = prefill(*core, ids, route);
-                const double prefill_ms = elapsed(start);
-                if (survey) greedy_tokens.push_back(previous);
-                const auto decode_start = Clock::now();
-                for (size_t step = 1; step < outputs; ++step) {
-                    const auto token_start = Clock::now();
-                    core->step(survey ? forced[step - 1] : previous, true); // synchronous dispatch + logit readback
-                    previous = greedy(*core);  // EOS never stops a benchmark
-                    latencies.push_back(elapsed(token_start));
-                    if (survey) greedy_tokens.push_back(previous);
-                }
-                const double decode_ms = elapsed(decode_start);
-                json result = {{"prompt_tokens", ids.size()}, {"output_tokens", outputs}, {"decode_steps", latencies.size()},
-                    {"sample", {{"prefill_ms", prefill_ms}, {"decode_ms", decode_ms}, {"decode_token_ms", latencies}}}};
-                if (survey) {
-                    result["survey_protocol"] = "phlegm-engine-survey-v1";
-                    result["greedy_tokens"] = greedy_tokens;
-                }
-                reply(std::move(result));
+                trial(request, ids, command == "survey_trial", core->max_ctx(), core->real_vocab(),
+                      [&] { return prefill(*core, ids, route); },
+                      [&](int token) { core->step(token, true); return greedy(*core); });
             } else throw std::runtime_error("unknown command");
         }
         std::_Exit(0);

@@ -53,8 +53,11 @@ fn id(m: &Meta, key: &str, len: usize) -> Result<Option<u32>, String> {
 }
 
 pub(super) fn load(dir: &Path) -> Result<(Tokenizer, Value), String> {
-    let path = gguf::model_file(dir)?;
-    from_metadata(&gguf::read_metadata_file(&path)?).map_err(|e| format!("{}: {e}", path.display()))
+    load_file(&gguf::model_file(dir)?)
+}
+
+pub(super) fn load_file(path: &Path) -> Result<(Tokenizer, Value), String> {
+    from_metadata(&gguf::read_metadata_file(path)?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn from_metadata(m: &Meta) -> Result<(Tokenizer, Value), String> {
@@ -79,6 +82,11 @@ fn from_metadata(m: &Meta) -> Result<(Tokenizer, Value), String> {
             false,
             false,
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        ),
+        ("gpt2", "inkling2") => (
+            false,
+            false,
+            r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         ),
         ("gemma4", "gemma4") => (true, false, r"[^\n]+|[\n]+"),
         _ => {
@@ -474,7 +482,12 @@ mod tests {
             bytes.extend(key.as_bytes());
             value(&mut bytes, v);
         }
-        std::fs::write(dir.join("publisher-Q4_K_M.gguf"), &bytes).unwrap();
+        std::fs::write(dir.join("mmproj.gguf"), b"projector sidecar").unwrap();
+        std::fs::write(dir.join("dspark.gguf"), b"draft sidecar").unwrap();
+        let weights = dir.join("publisher-Q4_K_M.gguf");
+        std::fs::write(&weights, &bytes).unwrap();
+        let encoder = super::super::load_gguf_encoder(&weights).unwrap();
+        assert_eq!(encoder.encode("ab", false).unwrap().get_ids(), [2]);
         assert_eq!(
             ChatTokenizer::load(&dir).unwrap().encode("ab").unwrap(),
             [2]

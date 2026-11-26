@@ -90,12 +90,17 @@ pub fn read_metadata_file(path: &Path) -> Result<HashMap<String, Metadata>, Stri
 }
 
 /// A bare model directory must select exactly one GGUF, independently of its
-/// publisher's filename. Ambiguous directories fail instead of picking a file.
+/// publisher's filename. The vision projector and DSpark weights are GGUF sidecars.
 pub fn model_file(dir: &Path) -> Result<std::path::PathBuf, String> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let path = entry.map_err(|e| e.to_string())?.path();
-        if path.is_file() && path.extension().is_some_and(|s| s.eq_ignore_ascii_case("gguf")) {
+        if path.is_file()
+            && path.extension().is_some_and(|s| s.eq_ignore_ascii_case("gguf"))
+            && !path.file_name().is_some_and(|s| {
+                s.eq_ignore_ascii_case("mmproj.gguf") || s.eq_ignore_ascii_case("dspark.gguf")
+            })
+        {
             files.push(path);
         }
     }

@@ -25,6 +25,8 @@
 //! concurrent handlers and one FIFO model lease; discovery stays available during generation.
 
 use crate::backend::{Backend, GenParams};
+#[path = "server_media.rs"]
+mod media;
 use crate::placeholder_tokenizer::PlaceholderTokenizer;
 use crate::reasoning_effort::{template_kwargs, Levels, TemplateVars, Thinking};
 use crate::sampler::{Penalties, Ramp, Sampler};
@@ -749,7 +751,23 @@ fn handle_chat_body(request: Request, state: &Arc<ServerState>, legacy: bool, bo
     if constraint.is_some() {
         kwargs.insert("enable_thinking".into(), json!(false));
     }
-    let prompt = match if legacy { Ok(String::new()) } else { state.tokenizer.apply_chat_template(&messages, &kwargs) } {
+    let raw_messages = req_json.get("messages").and_then(Value::as_array).filter(|_| !legacy);
+    let multimodal = match raw_messages.filter(|raw| media::has_images(raw)).map(|raw| {
+        let placeholder = state.backend.lock().unwrap().image_placeholder()
+            .ok_or("this model does not accept images")?;
+        let (contents, images) = media::parse(raw, messages.len() - raw.len())?;
+        Ok::<_, String>((placeholder, contents, images))
+    }).transpose() {
+        Ok(media) => media,
+        Err(e) => { respond_json(request, 400, &json!({"error":{"message":e,"type":"invalid_request_error"}})); return; }
+    };
+    let prompt = match if legacy { Ok(String::new()) }
+        else if let Some((_, contents, _)) = &multimodal {
+            match &state.tokenizer {
+                ServerTokenizer::Real(t) => t.render_chat_with_contents(&messages, contents, true, &kwargs),
+                _ => Err("image input requires the model tokenizer".into()),
+            }
+        } else { state.tokenizer.apply_chat_template(&messages, &kwargs) } {
         Ok(p) => p,
         Err(e) => {
             respond_json(
@@ -766,6 +784,12 @@ fn handle_chat_body(request: Request, state: &Arc<ServerState>, legacy: bool, bo
             Err(e) => { respond_json(request, 400, &json!({"error":{"message":e,"type":"invalid_request_error"}})); return; }
         }
     } else { state.tokenizer.encode(&prompt) };
+    let (prompt_ids, images) = if let Some((placeholder, _, mut images)) = multimodal {
+        match media::expand(&prompt_ids, placeholder, &mut images) {
+            Ok(ids) => (ids, images),
+            Err(e) => { respond_json(request, 400, &json!({"error":{"message":e,"type":"invalid_request_error"}})); return; }
+        }
+    } else { (prompt_ids, Vec::new()) };
     let max_tokens = match output_budget(
         requested_max_tokens,
         &state.cfg,
@@ -818,10 +842,10 @@ fn handle_chat_body(request: Request, state: &Arc<ServerState>, legacy: bool, bo
         max_tokens,
         sampler,
         stop_ids,
-        reuse_mark: if legacy { None } else { state.tokenizer.conversation_end(&messages, &kwargs, &prompt_ids) },
+        reuse_mark: if legacy || !images.is_empty() { None } else { state.tokenizer.conversation_end(&messages, &kwargs, &prompt_ids) },
     };
 
-    generation::respond(request, state, prompt_ids, params, model, reasoning,
+    generation::respond(request, state, prompt_ids, images, params, model, reasoning,
         tool_format.map(|f| (f, tools)), options);
 }
 
