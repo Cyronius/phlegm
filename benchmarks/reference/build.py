@@ -181,7 +181,10 @@ def main():
     commands, objects = [], []
     for source in [*sources, adapter]:
         obj = out / (source.stem + ".o")
-        extra = ["-ffp-contract=off"] if source.name == "block_host.cpp" else []
+        # GCC contracts a*b+c (intrinsics included) into FMA in C++ by default; MSVC does not. Inkling's
+        # 4-row Q8/F32 dot tiles then round differently from the 1-row tail, and verify stops matching decode.
+        no_contract = source.name == "block_host.cpp" or source.name.startswith("inkling2_")
+        extra = ["-ffp-contract=off"] if no_contract else []
         command = [*common, *extra, "-c", str(source), "-o", str(obj)]
         subprocess.run(command, check=True, cwd=out)
         commands.append(command)
