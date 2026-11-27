@@ -390,7 +390,15 @@ private:
         if (mode != "lean" && mode != "fast") throw std::runtime_error("unsupported Inkling 2 prefill mode");
         if (route == "sequential") return 1;
         if (route != "auto" && route != "block") throw std::runtime_error("unsupported Inkling 2 prefill route");
-        return mode == "lean" ? 64 : 256;
+        if (mode == "lean") return 64;
+        // Test-only: a longer prefill chunk, a multiple of the 256-row attention block. The engine attends it a
+        // block at a time and runs the experts and dense projections over the whole chunk.
+        if (const char* text = std::getenv("INKLING2_TEST_PREFILL_CHUNK")) {
+            const size_t rows = std::strtoull(text, nullptr, 10);
+            if (!rows || rows % 256) throw std::runtime_error("INKLING2_TEST_PREFILL_CHUNK must be a multiple of 256");
+            return rows;
+        }
+        return 256;
     }
 
     std::vector<float> prefill(const std::vector<int>& ids) {
