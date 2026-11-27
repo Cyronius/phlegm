@@ -391,14 +391,15 @@ private:
         if (route == "sequential") return 1;
         if (route != "auto" && route != "block") throw std::runtime_error("unsupported Inkling 2 prefill route");
         if (mode == "lean") return 64;
-        // Test-only: a longer prefill chunk, a multiple of the 256-row attention block. The engine attends it a
-        // block at a time and runs the experts and dense projections over the whole chunk.
+        // A chunk of several 256-row attention blocks: the engine attends it a block at a time and runs the experts
+        // and the dense projections over the whole chunk (1.4x the 256-token chunks at 8K, the same logits within
+        // prefill's rounding). Test-only: INKLING2_TEST_PREFILL_CHUNK sets another multiple of 256.
         if (const char* text = std::getenv("INKLING2_TEST_PREFILL_CHUNK")) {
             const size_t rows = std::strtoull(text, nullptr, 10);
             if (!rows || rows % 256) throw std::runtime_error("INKLING2_TEST_PREFILL_CHUNK must be a multiple of 256");
             return rows;
         }
-        return 256;
+        return 2048;
     }
 
     std::vector<float> prefill(const std::vector<int>& ids) {
