@@ -18,7 +18,7 @@ const HELP: &str =
   --embed-design <dir> [--embed-attention <dir>] --model-id <id> --model-revision <rev>
   --quantization <quant> --fixtures <cases.json> --output <report.json>
   [--embed-short-design <dir> [--embed-short-attention <dir>]]
-  [--embed-mid-design <dir> [--embed-mid-attention <dir>]]
+  [--embed-mid-design <dir>[;<dir>...] [--embed-mid-attention <dir>[;<dir>...]]]
   [--embed-packer EXE --embed-gguf-sha256 HASH] [--embed-pack-cache DIR]
   [--embed-pack-script FILE] [--embed-python PYTHON]
   [--warmups N] [--runs N] [--machine-info FILE] [--notes TEXT] [--development]
@@ -229,16 +229,12 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         .get("--embed-attention")
         .map(|p| absolute(p))
         .transpose()?;
-    let mut tiers = Vec::new();
-    for tier in ["short", "mid"] {
-        let design = flags.get(&format!("--embed-{tier}-design")).map(|p| absolute(p)).transpose()?;
-        let attention = flags.get(&format!("--embed-{tier}-attention")).map(|p| absolute(p)).transpose()?;
-        match (design, attention) {
-            (Some(design), attention) => tiers.push((design, attention)),
-            (None, Some(_)) => return Err(format!("--embed-{tier}-attention requires --embed-{tier}-design")),
-            (None, None) => {}
-        }
-    }
+    let tiers = embedding_pack::routes(|name| flags.get(name).map(String::as_str))?
+        .into_iter()
+        .map(|(design, attention)| {
+            Ok::<_, String>((absolute(&design.to_string_lossy())?, attention.map(|a| absolute(&a.to_string_lossy())).transpose()?))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let fixture = Path::new(value("--fixtures")?);
     let mut cases = cases(&fs::read(fixture).map_err(|e| e.to_string())?)?;
     let machine: MachineInfo = match flags.get("--machine-info") {

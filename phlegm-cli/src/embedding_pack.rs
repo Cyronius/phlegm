@@ -16,6 +16,33 @@ pub struct PreparedPack {
     pub source_sha256: Option<String>,
 }
 
+pub type Route = (PathBuf, Option<PathBuf>);
+
+// Shorter-context routes: one short design and any number of `;`-separated mid designs.
+pub fn routes<'a>(option: impl Fn(&str) -> Option<&'a str>) -> Result<Vec<Route>, String> {
+    let mut routes = Vec::new();
+    for tier in ["short", "mid"] {
+        let split = |name: String| -> Vec<&'a str> {
+            option(&name).map_or_else(Vec::new, |v| v.split(';').collect())
+        };
+        let designs = split(format!("--embed-{tier}-design"));
+        let attentions = split(format!("--embed-{tier}-attention"));
+        if (tier == "short" && designs.len() > 1)
+            || attentions.len() > designs.len()
+            || designs.iter().any(|d| d.trim().is_empty())
+        {
+            return Err(format!(
+                "--embed-{tier}-attention needs one --embed-{tier}-design entry per attention entry"
+            ));
+        }
+        for (i, design) in designs.iter().enumerate() {
+            let attention = attentions.get(i).filter(|a| !a.trim().is_empty());
+            routes.push((PathBuf::from(design), attention.map(PathBuf::from)));
+        }
+    }
+    Ok(routes)
+}
+
 pub fn is_gguf(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())

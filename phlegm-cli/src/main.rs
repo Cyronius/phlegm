@@ -24,7 +24,7 @@ commands:
   serve --embed-model DIR [--embed-python PYTHON] [--embed-source DIR] [--embed-model-name NAME]
   serve --embed-model PACK --embed-worker EXE --embed-design DIR [--embed-attention DIR] [--embed-model-name NAME]
     [--embed-short-design DIR [--embed-short-attention DIR]]
-    [--embed-mid-design DIR [--embed-mid-attention DIR]]
+    [--embed-mid-design DIR[;DIR...] [--embed-mid-attention DIR[;DIR...]]]
     GGUF input uses --embed-packer EXE --embed-gguf-sha256 HASH
     [--embed-pack-cache DIR] [--embed-pack-script FILE] [--embed-python PYTHON]
   serve --mock [--host H] [--port N]
@@ -288,16 +288,8 @@ fn serve(args: &[String]) -> Result<(), String> {
                 return Err("--embed-worker cannot be combined with Trit embedding options".into());
             }
             let design = opts.get("--embed-design").ok_or("--embed-worker requires --embed-design")?;
-            let mut routes = Vec::new();
-            for tier in ["short", "mid"] {
-                let design = opts.get(&format!("--embed-{tier}-design")).map(std::path::Path::new);
-                let attention = opts.get(&format!("--embed-{tier}-attention")).map(std::path::Path::new);
-                match (design, attention) {
-                    (Some(design), attention) => routes.push((design, attention)),
-                    (None, Some(_)) => return Err(format!("--embed-{tier}-attention requires --embed-{tier}-design")),
-                    (None, None) => {}
-                }
-            }
+            let routes = embedding_pack::routes(|name| opts.get(name).map(String::as_str))?;
+            let routes: Vec<_> = routes.iter().map(|(d, a)| (d.as_path(), a.as_deref())).collect();
             let design = std::path::Path::new(design);
             let pack = embedding_pack::prepare(&model_dir, design, |name| opts.get(name).map(String::as_str))?;
             let embedder = phlegm_core::embeddings::ResidentEmbeddingBackend::load_npue_routed(
