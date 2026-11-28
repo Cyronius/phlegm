@@ -393,13 +393,15 @@ private:
         if (mode == "lean") return 64;
         // A chunk of several 256-row attention blocks: the engine attends it a block at a time and runs the experts
         // and the dense projections over the whole chunk (1.4x the 256-token chunks at 8K, the same logits within
-        // prefill's rounding). Test-only: INKLING2_TEST_PREFILL_CHUNK sets another multiple of 256.
+        // prefill's rounding). 4,096 tokens give an expert 256 rows a visit on average, which fills the 96-row slots
+        // of its weight passes: 149 tok/s against 140 with 2,048 at 8K (2026-11-28).
+        // Test-only: INKLING2_TEST_PREFILL_CHUNK sets another multiple of 256.
         if (const char* text = std::getenv("INKLING2_TEST_PREFILL_CHUNK")) {
             const size_t rows = std::strtoull(text, nullptr, 10);
             if (!rows || rows % 256) throw std::runtime_error("INKLING2_TEST_PREFILL_CHUNK must be a multiple of 256");
             return rows;
         }
-        return 2048;
+        return 4096;
     }
 
     std::vector<float> prefill(const std::vector<int>& ids) {
