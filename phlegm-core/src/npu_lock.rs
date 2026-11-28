@@ -96,11 +96,22 @@ impl NpuLock {
     /// unreadable, holds no pid, or liveness can't be checked (no `/proc`).
     fn dead_owner(path: &std::path::Path) -> Option<u32> {
         let pid: u32 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
-        if pid == 0 || !std::path::Path::new("/proc/self").exists() {
+        if pid == 0 {
             return None;
         }
-        (!std::path::Path::new(&format!("/proc/{pid}")).exists()).then_some(pid)
+        #[cfg(windows)]
+        return (!windows_process_alive(pid)?).then_some(pid);
+        #[cfg(not(windows))]
+        {
+            if !std::path::Path::new("/proc/self").exists() {
+                return None;
+            }
+            (!std::path::Path::new(&format!("/proc/{pid}")).exists()).then_some(pid)
+        }
     }
+
+    #[cfg(test)]
+    const IMPOSSIBLE_PID: &'static str = if cfg!(windows) { "4294967291" } else { "4194305" };
 
     fn start(path: PathBuf, interval: Duration) -> Self {
         let owner = std::process::id().to_string();
@@ -149,6 +160,36 @@ impl Drop for NpuLock {
     }
 }
 
+// None when Windows cannot say, so the caller falls back to the age rule.
+#[cfg(windows)]
+fn windows_process_alive(pid: u32) -> Option<bool> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return match GetLastError() {
+                ERROR_INVALID_PARAMETER => Some(false),
+                ERROR_ACCESS_DENIED => Some(true),
+                _ => None,
+            };
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        (ok != 0).then_some(code == STILL_ACTIVE)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,9 +235,9 @@ mod tests {
         let path = fixture();
         // Our own pid is alive.
         assert_eq!(NpuLock::dead_owner(&path), None);
-        // A pid above the kernel's pid_max (2^22) can't exist.
-        std::fs::write(&path, "4194305").unwrap();
-        assert_eq!(NpuLock::dead_owner(&path), Some(4194305));
+        // No process can have this pid on Linux (above pid_max) or Windows (not a multiple of 4).
+        std::fs::write(&path, NpuLock::IMPOSSIBLE_PID).unwrap();
+        assert_eq!(NpuLock::dead_owner(&path), NpuLock::IMPOSSIBLE_PID.parse().ok());
         // Garbage falls back to the age rule.
         std::fs::write(&path, "not a pid").unwrap();
         assert_eq!(NpuLock::dead_owner(&path), None);
@@ -205,9 +246,25 @@ mod tests {
     }
 
     #[test]
+    fn exited_process_is_a_dead_owner() {
+        let path = fixture();
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap()
+        } else {
+            std::process::Command::new("true").spawn().unwrap()
+        };
+        let pid = child.id();
+        child.wait().unwrap();
+        drop(child);
+        std::fs::write(&path, pid.to_string()).unwrap();
+        assert_eq!(NpuLock::dead_owner(&path), Some(pid));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn acquire_takes_over_a_dead_owners_lock_at_once() {
         let path = fixture();
-        std::fs::write(&path, "4194305").unwrap();
+        std::fs::write(&path, NpuLock::IMPOSSIBLE_PID).unwrap();
         std::env::set_var("PHLEGM_NPU_LOCK", &path);
         let start = Instant::now();
         let lock = NpuLock::acquire("test").unwrap();
