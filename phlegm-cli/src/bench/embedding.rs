@@ -142,16 +142,22 @@ fn artifact_hashes(directory: &Path) -> Result<BTreeMap<String, String>, String>
 }
 
 fn projection(design: &Path) -> Result<(usize, BTreeMap<String, String>), String> {
-    let projector = artifact_hashes(&design.join("gemm_rtp"))?;
+    // A fused encoder design (bert_fused/) names its context "tokens"; a GEMM design names it "seq".
+    let (folder, key) = if design.join("bert_fused/design.json").is_file() {
+        ("bert_fused", "tokens")
+    } else {
+        ("gemm_rtp", "seq")
+    };
+    let projector = artifact_hashes(&design.join(folder))?;
     if !projector.contains_key("design.json") || !projector.contains_key("final.xclbin") {
-        return Err("embedding benchmark requires an exported GEMM RTP design".into());
+        return Err("embedding benchmark requires an exported GEMM RTP or fused BERT design".into());
     }
     let geometry: Value = serde_json::from_slice(
-        &fs::read(design.join("gemm_rtp/design.json")).map_err(|e| e.to_string())?,
+        &fs::read(design.join(folder).join("design.json")).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     let context = geometry
-        .get("seq")
+        .get(key)
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .filter(|&n| n > 0)
@@ -285,7 +291,17 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         1 => route_artifacts.pop().unwrap(),
         _ => Value::Array(route_artifacts),
     };
-    let routes: Vec<_> = tiers.iter().map(|(dir, attention)| (dir.as_path(), attention.as_deref())).collect();
+    let packs = tiers
+        .iter()
+        .map(|(dir, _)| {
+            embedding_pack::route_pack(&model_path, &design, dir, |name| flags.get(name).map(String::as_str))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let routes: Vec<_> = tiers
+        .iter()
+        .zip(&packs)
+        .map(|((dir, attention), pack)| (dir.as_path(), attention.as_deref(), pack.as_deref()))
+        .collect();
     let mut backend = ResidentEmbeddingBackend::load_npue_routed(
         model.into(),
         &worker,

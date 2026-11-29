@@ -251,7 +251,7 @@ impl ResidentEmbeddingBackend {
         pack: &Path,
         design: &Path,
         attention: Option<&Path>,
-        short: &[(&Path, Option<&Path>)],
+        short: &[(&Path, Option<&Path>, Option<&Path>)],
     ) -> Result<Self, String> {
         let lock = NpuLock::acquire("phlegm NPUE embeddings")?;
         let (worker, hello) = Worker::start_npue(executable, pack, design, attention)?;
@@ -263,8 +263,9 @@ impl ResidentEmbeddingBackend {
             .ok_or("embedding worker omitted its vector width")?;
         let mut short = short
                 .iter()
-                .map(|&(design, attention)| {
-                    let (worker, probe) = Worker::start_npue(executable, pack, design, attention)?;
+                .map(|&(design, attention, own_pack)| {
+                    let (worker, probe) =
+                        Worker::start_npue(executable, own_pack.unwrap_or(pack), design, attention)?;
                     let full_context = hello
                         .get("context")
                         .and_then(Value::as_u64)

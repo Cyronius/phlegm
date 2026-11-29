@@ -43,6 +43,23 @@ pub fn routes<'a>(option: impl Fn(&str) -> Option<&'a str>) -> Result<Vec<Route>
     Ok(routes)
 }
 
+// A fused encoder design takes its own pack; GEMM designs of one family share the full design's pack.
+fn is_fused(design: &Path) -> bool {
+    design.join("bert_fused/design.json").is_file()
+}
+
+pub fn route_pack<'a>(
+    model: &Path,
+    full_design: &Path,
+    design: &Path,
+    option: impl Fn(&str) -> Option<&'a str>,
+) -> Result<Option<PathBuf>, String> {
+    if is_fused(design) == is_fused(full_design) {
+        return Ok(None);
+    }
+    prepare(model, design, option).map(|pack| Some(pack.path))
+}
+
 pub fn is_gguf(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())

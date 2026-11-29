@@ -289,9 +289,13 @@ fn serve(args: &[String]) -> Result<(), String> {
             }
             let design = opts.get("--embed-design").ok_or("--embed-worker requires --embed-design")?;
             let routes = embedding_pack::routes(|name| opts.get(name).map(String::as_str))?;
-            let routes: Vec<_> = routes.iter().map(|(d, a)| (d.as_path(), a.as_deref())).collect();
             let design = std::path::Path::new(design);
             let pack = embedding_pack::prepare(&model_dir, design, |name| opts.get(name).map(String::as_str))?;
+            let packs = routes.iter()
+                .map(|(d, _)| embedding_pack::route_pack(&model_dir, design, d, |name| opts.get(name).map(String::as_str)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let routes: Vec<_> = routes.iter().zip(&packs)
+                .map(|((d, a), p)| (d.as_path(), a.as_deref(), p.as_deref())).collect();
             let embedder = phlegm_core::embeddings::ResidentEmbeddingBackend::load_npue_routed(
                 model_id,
                 std::path::Path::new(worker),
