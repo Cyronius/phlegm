@@ -291,12 +291,9 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         1 => route_artifacts.pop().unwrap(),
         _ => Value::Array(route_artifacts),
     };
-    let packs = tiers
-        .iter()
-        .map(|(dir, _)| {
-            embedding_pack::route_pack(&model_path, &design, dir, |name| flags.get(name).map(String::as_str))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let designs: Vec<_> = tiers.iter().map(|(dir, _)| dir.as_path()).collect();
+    let packs =
+        embedding_pack::route_packs(&model_path, &design, &designs, |name| flags.get(name).map(String::as_str))?;
     let routes: Vec<_> = tiers
         .iter()
         .zip(&packs)

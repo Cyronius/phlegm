@@ -48,16 +48,30 @@ fn is_fused(design: &Path) -> bool {
     design.join("bert_fused/design.json").is_file()
 }
 
-pub fn route_pack<'a>(
+// A route's pack, or None for the full design's pack. A fused pack does not depend on the slot count,
+// so the fused routes of a model share the first one.
+pub fn route_packs<'a>(
     model: &Path,
     full_design: &Path,
-    design: &Path,
+    designs: &[&Path],
     option: impl Fn(&str) -> Option<&'a str>,
-) -> Result<Option<PathBuf>, String> {
-    if is_fused(design) == is_fused(full_design) {
-        return Ok(None);
-    }
-    prepare(model, design, option).map(|pack| Some(pack.path))
+) -> Result<Vec<Option<PathBuf>>, String> {
+    let mut fused = None;
+    designs
+        .iter()
+        .map(|design| {
+            if is_fused(design) == is_fused(full_design) {
+                return Ok(None);
+            }
+            if !is_fused(design) {
+                return prepare(model, design, &option).map(|pack| Some(pack.path));
+            }
+            if fused.is_none() {
+                fused = Some(prepare(model, design, &option)?.path);
+            }
+            Ok(fused.clone())
+        })
+        .collect()
 }
 
 pub fn is_gguf(path: &Path) -> bool {
@@ -154,4 +168,25 @@ pub fn prepare<'a>(
         path,
         source_sha256: Some(expected),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fused_routes_share_a_pack_and_gemm_routes_use_the_full_one() {
+        let root = std::env::temp_dir().join(format!("phlegm-route-packs-{}", std::process::id()));
+        for name in ["short/bert_fused", "mid/bert_fused", "long", "full"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for name in ["short", "mid"] {
+            std::fs::write(root.join(name).join("bert_fused/design.json"), "{}").unwrap();
+        }
+        let model = root.join("model.npue");
+        let (short, mid, long) = (root.join("short"), root.join("mid"), root.join("long"));
+        let packs = route_packs(&model, &root.join("full"), &[&short, &mid, &long], |_| None).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(packs, vec![Some(model.clone()), Some(model), None]);
+    }
 }

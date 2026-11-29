@@ -291,9 +291,8 @@ fn serve(args: &[String]) -> Result<(), String> {
             let routes = embedding_pack::routes(|name| opts.get(name).map(String::as_str))?;
             let design = std::path::Path::new(design);
             let pack = embedding_pack::prepare(&model_dir, design, |name| opts.get(name).map(String::as_str))?;
-            let packs = routes.iter()
-                .map(|(d, _)| embedding_pack::route_pack(&model_dir, design, d, |name| opts.get(name).map(String::as_str)))
-                .collect::<Result<Vec<_>, _>>()?;
+            let designs: Vec<_> = routes.iter().map(|(d, _)| d.as_path()).collect();
+            let packs = embedding_pack::route_packs(&model_dir, design, &designs, |name| opts.get(name).map(String::as_str))?;
             let routes: Vec<_> = routes.iter().zip(&packs)
                 .map(|((d, a), p)| (d.as_path(), a.as_deref(), p.as_deref())).collect();
             let embedder = phlegm_core::embeddings::ResidentEmbeddingBackend::load_npue_routed(
