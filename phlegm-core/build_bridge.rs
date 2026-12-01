@@ -2,6 +2,8 @@
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, fs, path::{Path, PathBuf}, process::Command};
 
+const SHARED_GGUF: &str = "open-kernels/src/gguf";
+
 fn collect(base: &Path, prefix: &str, files: &mut BTreeMap<String, String>) {
     for entry in fs::read_dir(base).expect("read engine inputs") {
         let path = entry.expect("engine input").path();
@@ -18,6 +20,10 @@ pub fn engine_hash(root: &Path) -> String {
     let mut files = BTreeMap::new();
     collect(&root.join("open-kernels/src/open_qwen36"), "engine", &mut files);
     collect(&root.join("open-kernels/src/include/nlohmann"), "json", &mut files);
+    let gguf = root.join(SHARED_GGUF);
+    if gguf.is_dir() {
+        collect(&gguf, "gguf", &mut files);
+    }
     for (name, path) in [
         ("bridge/bridge.cpp", "benchmarks/reference/bridge.cpp"),
         ("harness/stream_patch.hpp", "open-kernels/open_kernels/harness/stream_patch.hpp"),
@@ -34,6 +40,10 @@ pub fn engine_hash(root: &Path) -> String {
 pub fn emit(root: &Path) {
     for path in ["open-kernels/src/open_qwen36", "open-kernels/src/include/nlohmann", "open-kernels/open_kernels/harness/stream_patch.hpp"] {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
+    }
+    let gguf = root.join(SHARED_GGUF);
+    if gguf.is_dir() {
+        println!("cargo:rerun-if-changed={}", gguf.display());
     }
     println!("cargo:rustc-env=PHLEGM_ENGINE_TREE_SHA256={}", engine_hash(root));
 }

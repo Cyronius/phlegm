@@ -41,6 +41,13 @@ function SourceFiles {
         $relative = $file.FullName.Substring($engine.Length + 1).Replace('\', '/')
         $files["engine/$relative"] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     }
+    $gguf = Join-Path $ReferenceRoot 'src/gguf'
+    if (Test-Path -LiteralPath $gguf -PathType Container) {
+        foreach ($file in Get-ChildItem -LiteralPath $gguf -File -Recurse | Where-Object { $_.Extension -in @('.cpp', '.hpp', '.h') }) {
+            $relative = $file.FullName.Substring($gguf.Length + 1).Replace('\', '/')
+            $files["gguf/$relative"] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    }
     foreach ($base in @(
         @{ Path = "$ReferenceRoot/src/include/nlohmann"; Prefix = 'json' },
         @{ Path = $XrtInclude; Prefix = 'xrt' }
