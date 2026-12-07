@@ -604,14 +604,22 @@ int main() {
                 else if (wanted == "auto") route = core->layer_major_ok() ? "layer-major" : (core->gemm_block_t() ? "gemm-block" : "sequential");
                 else if (wanted == "block" && core->gemm_block_t()) route = "gemm-block";
                 else throw std::runtime_error("unsupported requested prefill route");
-                reply({{"device", device->get_info<xrt::info::device::name>()},
+                json hello{{"device", device->get_info<xrt::info::device::name>()},
                     {"context_capacity", core->max_ctx()}, {"layers", core->num_layers()},
                     {"real_vocab", core->real_vocab()}, {"prefill_route", route},
                     {"weights_file", core->is_gguf() ? "model.gguf" : "model.q4nx"},
                     {"recurrent_layers", recurrent_layers(*core)},
                     {"verify_width", recurrent_layers(*core) ? (core->verify_rows() >= 2 ? core->verify_rows() : 0) : kVerifyWidth},
                     {"verify_ref", true},
-                    {"draft", drafter ? json{{"method", "dflash2"}, {"max", core->verify_rows() - 1}} : json(nullptr)}});
+                    {"draft", drafter ? json{{"method", "dflash2"}, {"max", core->verify_rows() - 1}} : json(nullptr)}};
+                // A fixed-width recurrent pass costs the same for any draft length: with 3 or more rows, lookup drafts
+                // only whole matches and needs min_rows - 1 of them (PHLEGM_VERIFY_MIN_ROWS overrides the 3).
+                if (!drafter && recurrent_layers(*core) && core->verify_rows() >= 3) {
+                    const char* m = std::getenv("PHLEGM_VERIFY_MIN_ROWS");
+                    const size_t min_rows = m ? std::strtoul(m, nullptr, 10) : 3;
+                    hello["long_verify"] = {{"min_rows", min_rows}, {"max_rows", core->verify_rows()}};
+                }
+                reply(hello);
                 continue;
             }
 #ifdef PHLEGM_INKLING2

@@ -922,7 +922,7 @@ impl NpuBackend {
             .then(|| Some((hello["long_verify"]["min_rows"].as_u64()?, hello["long_verify"]["max_rows"].as_u64()?)))
             .flatten()
             .map(|(min, max)| (min as usize, max.min(256) as usize))
-            .filter(|&(min, max)| min >= 2 && min <= max && max > verify_width
+            .filter(|&(min, max)| min >= 2 && min <= max && max >= verify_width
                 && (max * real_vocab * 4) as u64 <= MAX_LOGIT_BYTES);
         Ok(Self {
             verify_width,
