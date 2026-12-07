@@ -543,7 +543,7 @@ int main() {
     try {
         std::string line;
         while (std::getline(std::cin, line)) {
-            size_t request_limit = 1'000'000;
+            size_t request_limit = 2'500'000;  // a 262,144-token prompt as JSON ids
 #ifdef PHLEGM_INKLING2
             if (inkling2) request_limit = inkling_request_limit;
 #endif
@@ -574,7 +574,7 @@ int main() {
                     continue;
                 }
 #endif
-                if (config.max_ctx < 2 || config.max_ctx > 131072 || !config.timeout_ms)
+                if (config.max_ctx < 2 || config.max_ctx > 262144 || !config.timeout_ms)
                     throw std::runtime_error("invalid context capacity or dispatch timeout");
                 if (!std::filesystem::is_regular_file(std::filesystem::path(config.kernel_dir) / "manifest.json"))
                     throw std::runtime_error("missing kernel manifest.json");
