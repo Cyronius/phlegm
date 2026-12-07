@@ -442,7 +442,7 @@ fn loopback_origin(origin: &str) -> bool {
     })
 }
 
-fn authorize(request: &Request, cfg: &ServerConfig) -> bool {
+pub(crate) fn authorize(request: &Request, cfg: &ServerConfig) -> bool {
     let origin = request.headers().iter().find(|h| h.field.equiv("Origin"))
         .map(|h| h.value.as_str());
     let allowed = if cfg.allowed_origins.trim() == "*" {
@@ -983,17 +983,17 @@ fn sse_end(writer: &mut dyn Write) -> std::io::Result<()> {
 // Small helpers
 // --------------------------------------------------------------------------
 
-fn json_content_type() -> Header {
-    Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap()
-}
-
 thread_local! { static CORS_ORIGIN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
 
 pub(crate) fn respond_json(request: Request, status: u16, value: &Value) {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    respond_data(request, status, body, "application/json");
+}
+
+pub(crate) fn respond_data(request: Request, status: u16, body: Vec<u8>, content_type: &str) {
     let mut response = Response::from_data(body)
         .with_status_code(status)
-        .with_header(json_content_type())
+        .with_header(Header::from_bytes("Content-Type", content_type).unwrap())
         .with_header(Header::from_bytes("Access-Control-Allow-Methods", "GET, POST, OPTIONS").unwrap())
         .with_header(Header::from_bytes("Access-Control-Allow-Headers", "Authorization, Content-Type").unwrap())
         .with_header(Header::from_bytes("Vary", "Origin").unwrap());

@@ -25,6 +25,27 @@ mounted here as a submodule. Clone with `git clone --recurse-submodules`, or run
 a plain clone. openflowlm-next (https://github.com/Atomic-Germ/openflowlm-next) has the same paths;
 `open-kernels/open_kernels/UPSTREAM.md` records what moves between the two.
 
+## Whisper transcription on Linux
+
+Build `phlegm-cli` and the matching `phlegm-whisper-worker` from the
+`open-kernels` submodule. Follow `open-kernels/specs/open-engine/whisper-v3-turbo.md`
+to prepare the GGUF model directory and export its resident NPU kernels.
+Install FFmpeg and place the worker beside the CLI, or pass `--asr-worker PATH`.
+The CLI looks for kernels in `MODEL_DIR/open_kernels` by default.
+
+```sh
+phlegm run --asr-model MODEL_DIR --audio clip.wav
+phlegm bench transcribe --asr-model MODEL_DIR --audio clip.wav --runs 3
+phlegm serve --asr-model MODEL_DIR --asr-model-name whisper-v3-turbo --port 52749
+curl http://127.0.0.1:52749/v1/audio/transcriptions \
+  -F model=whisper-v3-turbo -F file=@clip.wav \
+  -F response_format=verbose_json -F 'timestamp_granularities[]=word'
+```
+
+The benchmark reports warm inference separately from media decoding and
+worker startup. The resident package runs model inference on the NPU.
+Phlegm handles media decoding, tokenization and request scheduling on the host.
+
 ## Building
 
 Rust (stable) and MSVC on Windows:
