@@ -195,6 +195,13 @@ no resident model, and does not prevent a later load. A stream already running i
 never canceled by another model request. Client disconnects follow the existing
 generation behavior; the lease remains held until its handler actually returns.
 
+`--timeout SECONDS` (default 600) bounds how long the NPU bridge may stay silent, not how long
+a request may take (since 2026-12-07). The bridge sends a `{"progress":true}` line at most every
+20 s during a long prefill, and each one restarts the timer, so a 262,144-token prompt needs no
+override while a hung bridge still fails after the timeout. A layer-major prompt longer than
+16,384 tokens is prefilled in 16,384-token pieces so the bridge can report between them; benchmark
+runs do not ask for progress and keep the single-pass prefill.
+
 `--queue-timeout SECONDS` defaults to 600, measured from entry to the model queue
 after reading the bounded request body. Timed-out waiters leave the queue. It
 does not cancel another request's load or generation, nor bound the selected

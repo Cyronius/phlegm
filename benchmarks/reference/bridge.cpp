@@ -62,11 +62,30 @@ static std::vector<int> prompt_ids(const json& request, const Core& core) {
         throw std::runtime_error("prompt token outside the model vocabulary");
     return ids;
 }
+// Set by init's "progress": a long prefill then sends {"progress":true} lines, so the client's
+// reply timeout measures silence rather than the whole prompt.
+static bool g_progress = false;
+static constexpr size_t progress_piece = 16384;
+static constexpr double progress_every_ms = 20'000;
+static Clock::time_point g_last_progress;
+static void progress(Core& core) {
+    if (!g_progress || elapsed(g_last_progress) < progress_every_ms) return;
+    std::cout << json({{"progress", true}, {"position", core.position()}}).dump() << '\n' << std::flush;
+    g_last_progress = Clock::now();
+}
 static void run_prefill(Core& core, const std::vector<int>& ids, const std::string& route, bool want_logits = true) {
     if (static_cast<size_t>(core.position()) + ids.size() > core.max_ctx())
         throw std::runtime_error("prefill exceeds context capacity");
     if (ids.empty()) return;
-    if (route == "layer-major") {
+    g_last_progress = Clock::now();
+    if (route == "layer-major" && g_progress && ids.size() > progress_piece) {
+        for (size_t at = 0; at < ids.size(); at += progress_piece) {
+            const size_t real = std::min(progress_piece, ids.size() - at);
+            core.step_gemm_prompt(std::vector<int>(ids.begin() + at, ids.begin() + at + real),
+                                  want_logits && at + real == ids.size());
+            progress(core);
+        }
+    } else if (route == "layer-major") {
         core.step_gemm_prompt(ids, want_logits);
     } else if (route == "gemm-block") {
         const size_t block_size = core.gemm_block_t();
@@ -77,9 +96,13 @@ static void run_prefill(Core& core, const std::vector<int>& ids, const std::stri
             block.resize(block_size, block.back());
             core.step_gemm_block(block, real, want_logits && at + real == ids.size());
             at += real;
+            progress(core);
         }
     } else {
-        for (size_t i = 0; i < ids.size(); ++i) core.step(ids[i], want_logits && i + 1 == ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            core.step(ids[i], want_logits && i + 1 == ids.size());
+            progress(core);
+        }
     }
 }
 
@@ -560,6 +583,7 @@ int main() {
                 config.timeout_ms = request.at("dispatch_timeout_ms").get<unsigned>();
                 config.prefill_mode = request.at("prefill_mode").get<std::string>();
                 config.verbose = false;
+                g_progress = request.value("progress", false);
                 const auto wanted = request.at("prefill_route").get<std::string>();
 #ifdef PHLEGM_INKLING2
                 std::ifstream kernel_manifest(std::filesystem::path(config.kernel_dir) / "manifest.json");
