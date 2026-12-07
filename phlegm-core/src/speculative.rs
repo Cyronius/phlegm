@@ -56,6 +56,9 @@ pub struct Lookup {
     pub nmax: usize,
     pub nmin: usize,
     pub extend: bool,
+    /// Pad an extended draft to the full budget with its last token. Without padding a draft
+    /// holds only matched tokens, so a bridge with several verify widths can run a narrow pass.
+    pub pad: bool,
 }
 impl Default for Lookup {
     fn default() -> Self {
@@ -63,6 +66,7 @@ impl Default for Lookup {
             nmax: 4,
             nmin: 2,
             extend: true,
+            pad: true,
         }
     }
 }
@@ -100,7 +104,7 @@ impl Lookup {
                 break;
             }
         }
-        if self.extend && !out.is_empty() {
+        if self.extend && self.pad && !out.is_empty() {
             out.resize(k, *out.last().unwrap());
         }
         (first_n, out)
@@ -116,6 +120,7 @@ impl Drafter for LongLookup {
             nmax: 4,
             nmin: 4,
             extend: false,
+            pad: false,
         };
         let mut work = history.to_vec();
         let mut out = Vec::new();
@@ -129,6 +134,16 @@ impl Drafter for LongLookup {
         }
         Draft::Tokens(out)
     }
+}
+
+/// Rows a cycle sends when the bridge has passes of several widths (ascending): a draft that
+/// fills no pass exactly is cut to the widest pass it fills when `down`, else sent whole and
+/// padded by the bridge to the next pass. One row is a plain step.
+pub fn snap_rows(widths: &[usize], rows: usize, down: bool) -> usize {
+    if rows <= 1 || widths.is_empty() || widths.contains(&rows) || !down {
+        return rows;
+    }
+    widths.iter().copied().filter(|&w| w <= rows).max().unwrap_or(1)
 }
 
 pub trait DraftPolicy {
@@ -263,6 +278,7 @@ mod tests {
                 nmax: c["nmax"].as_u64().unwrap() as usize,
                 nmin: c["nmin"].as_u64().unwrap() as usize,
                 extend: c["extend"].as_bool().unwrap(),
+                pad: true,
             };
             assert_eq!(
                 lookup.lookup(&ids("hist"), c["k"].as_u64().unwrap() as usize),
@@ -272,6 +288,17 @@ mod tests {
             );
         }
         assert_eq!(Lookup::default().lookup(&[], 3), (0, vec![]));
+        let unpadded = Lookup {
+            pad: false,
+            ..Lookup::default()
+        };
+        assert_eq!(Lookup::default().lookup(&[7, 8, 9, 7, 8], 3).1, vec![9, 7, 8]);
+        assert_eq!(unpadded.lookup(&[5, 1, 2, 1, 2], 3).1.len(), 3);
+        assert_eq!(unpadded.lookup(&[1, 2, 3, 1, 2], 3).1, vec![3, 1, 2]);
+        assert_eq!(snap_rows(&[2, 4], 3, true), 2);
+        assert_eq!(snap_rows(&[2, 4], 3, false), 3);
+        assert_eq!(snap_rows(&[2, 4], 4, true), 4);
+        assert_eq!(snap_rows(&[2, 4], 1, true), 1);
         assert_eq!(Lookup::default().lookup(&[1, 2, 1, 2], 0), (0, vec![]));
     }
     #[test]

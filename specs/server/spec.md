@@ -618,7 +618,11 @@ and every shipped registry entry are `off`, except `qwen3.5:4b` and
 per model, decode equal or slightly faster). A bridge model with recurrent
 layers advertises `verify_width` only when its kernel set carries the engine's
 verify pass; drafts then run in that fixed-width pass and accepted rows are
-kept with the engine's commit, since a recurrent state cannot seek back. No hardware speed or exactness
+kept with the engine's commit, since a recurrent state cannot seek back. When the kernel set carries passes
+of several widths, the bridge also advertises `verify_widths` (ascending, the last equal to
+`verify_width`) and runs the narrowest pass that holds a cycle's rows; lookup then sends only matched
+tokens, unpadded, and cuts a draft that fills no pass to the widest pass it fills
+(`PHLEGM_VERIFY_SNAP=up` sends it whole, padded by the bridge). No hardware speed or exactness
 claim is established by the Rust fake-bridge checks below; default-on requires
 the model/method's numerical, serving and paired performance gates.
 

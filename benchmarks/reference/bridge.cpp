@@ -478,16 +478,22 @@ static void verify_pass(Core& core, Pending& pending, const json& request, Draft
         }
 #endif
     }
+    // the narrowest pass that holds the rows; its padding rows repeat the last token
+    auto pass_rows = [&](size_t want) {
+        for (size_t w : core.verify_widths()) if (w >= want) return w;
+        return width;
+    };
     // the pass writes all its rows' KV: near the end of the context drop the bridge's own drafts
-    if (tokens.size() > 1 && start + width > core.max_ctx() && draft) tokens.resize(1);
-    if (start + (tokens.size() > 1 ? width : 1) > core.max_ctx()) throw std::runtime_error("verify exceeds context capacity");
+    if (tokens.size() > 1 && start + pass_rows(tokens.size()) > core.max_ctx() && draft) tokens.resize(1);
+    const size_t pw = pass_rows(tokens.size());
+    if (start + (tokens.size() > 1 ? pw : 1) > core.max_ctx()) throw std::runtime_error("verify exceeds context capacity");
     std::vector<float> rows(tokens.size() * n);
     bool pass = tokens.size() > 1;
     if (pass) {
         std::vector<int> padded(tokens);
-        padded.resize(width, tokens.back());
-        std::vector<int> argmax(width);
-        core.step_verify(padded.data(), argmax.data(), true);
+        padded.resize(pw, tokens.back());
+        std::vector<int> argmax(pw);
+        core.step_verify(padded.data(), argmax.data(), true, pw);
         for (size_t r = 0; r < tokens.size(); ++r) std::copy(core.verify_logits(r), core.verify_logits(r) + n, rows.begin() + r * n);
     } else {
         core.step(tokens.front(), true);
@@ -614,7 +620,11 @@ int main() {
                     {"draft", drafter ? json{{"method", "dflash2"}, {"max", core->verify_rows() - 1}} : json(nullptr)}};
                 // A fixed-width recurrent pass costs the same for any draft length: with 3 or more rows, lookup drafts
                 // only whole matches and needs min_rows - 1 of them (PHLEGM_VERIFY_MIN_ROWS overrides the 3).
-                if (!drafter && recurrent_layers(*core) && core->verify_rows() >= 3) {
+                // With passes of several widths a short draft runs a narrow pass, so lookup drafts every match.
+                const auto widths = core->verify_widths();
+                if (!drafter && recurrent_layers(*core) && widths.size() > 1) {
+                    hello["verify_widths"] = widths;
+                } else if (!drafter && recurrent_layers(*core) && core->verify_rows() >= 3) {
                     const char* m = std::getenv("PHLEGM_VERIFY_MIN_ROWS");
                     const size_t min_rows = m ? std::strtoul(m, nullptr, 10) : 3;
                     hello["long_verify"] = {{"min_rows", min_rows}, {"max_rows", core->verify_rows()}};

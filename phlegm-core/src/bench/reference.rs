@@ -792,6 +792,8 @@ pub struct NpuBackend {
     verify_width: usize,
     /// (min_rows, max_rows) of the bridge's long verify passes for lookup drafts.
     long_verify: Option<(usize, usize)>,
+    /// Widths of the bridge's verify passes, ascending, when it has more than one; the last is verify_width.
+    verify_widths: Vec<usize>,
     draft_max: usize,
     dspark: bool,
     process: Process,
@@ -924,9 +926,17 @@ impl NpuBackend {
             .map(|(min, max)| (min as usize, max.min(256) as usize))
             .filter(|&(min, max)| min >= 2 && min <= max && max >= verify_width
                 && (max * real_vocab * 4) as u64 <= MAX_LOGIT_BYTES);
+        let verify_widths: Vec<usize> = (process.protocol == 2 && !dspark && draft_max == 0 && long_verify.is_none())
+            .then(|| hello["verify_widths"].as_array().cloned())
+            .flatten()
+            .map(|a| a.iter().filter_map(Value::as_u64).map(|w| w as usize).collect())
+            .filter(|w: &Vec<usize>| w.len() > 1 && w.windows(2).all(|p| p[0] < p[1]) && w[0] >= 2
+                && w.last() == Some(&verify_width))
+            .unwrap_or_default();
         Ok(Self {
             verify_width,
             long_verify,
+            verify_widths,
             draft_max,
             dspark,
             process,
