@@ -794,6 +794,7 @@ pub struct NpuBackend {
     long_verify: Option<(usize, usize)>,
     draft_max: usize,
     dspark: bool,
+    dflash2: bool,
     process: Process,
     context_capacity: usize,
     real_vocab: usize,
@@ -912,7 +913,8 @@ impl NpuBackend {
         let verify_width = if process.protocol == 2 {
             hello["verify_width"].as_u64().unwrap_or(0).min(verify_limit) as usize
         } else { 0 };
-        let draft_max = if dspark || hello["draft"]["method"] == "mtp" {
+        let dflash2 = process.protocol == 2 && hello["draft"]["method"] == "dflash2";
+        let draft_max = if dspark || dflash2 || hello["draft"]["method"] == "mtp" {
             hello["draft"]["max"].as_u64().unwrap_or(0).min((verify_width.saturating_sub(1)) as u64) as usize
         } else { 0 };
         if dspark && (draft_max == 0 || recurrent.is_some()) {
@@ -929,6 +931,7 @@ impl NpuBackend {
             long_verify,
             draft_max,
             dspark,
+            dflash2,
             process,
             context_capacity,
             real_vocab,

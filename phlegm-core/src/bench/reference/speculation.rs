@@ -11,15 +11,18 @@ impl NpuBackend {
         &self,
         mode: SpeculativeMode,
     ) -> Result<Option<Box<dyn Drafter>>, String> {
+        if mode == SpeculativeMode::Dflash2 && !self.dflash2 {
+            return Err("dflash2 speculative decoding needs a DFlash 2 drafter in the model directory and a verify kernel set".into());
+        }
         // Old bridges always use the plain loop, even if speculation was requested.
         if mode == SpeculativeMode::Off || self.verify_width == 0 {
             return Ok(None);
         }
         match mode {
-            SpeculativeMode::Mtp if self.draft_max == 0 || self.dspark => {
+            SpeculativeMode::Mtp if self.draft_max == 0 || self.dspark || self.dflash2 => {
                 Err("mtp speculative decoding requires a bridge MTP drafter (P4 stage 4)".into())
             }
-            SpeculativeMode::Mtp => Ok(Some(Box::new(Bridge {
+            SpeculativeMode::Mtp | SpeculativeMode::Dflash2 => Ok(Some(Box::new(Bridge {
                 max: self.draft_max,
             }))),
             SpeculativeMode::Auto if self.draft_max > 0 => Ok(Some(Box::new(Bridge {

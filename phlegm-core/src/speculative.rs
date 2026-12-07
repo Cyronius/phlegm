@@ -10,6 +10,7 @@ pub enum SpeculativeMode {
     Auto,
     Lookup,
     Mtp,
+    Dflash2,
 }
 
 impl std::str::FromStr for SpeculativeMode {
@@ -20,7 +21,8 @@ impl std::str::FromStr for SpeculativeMode {
             "auto" => Ok(Self::Auto),
             "lookup" => Ok(Self::Lookup),
             "mtp" => Ok(Self::Mtp),
-            _ => Err("speculative must be off, auto, lookup or mtp".into()),
+            "dflash2" => Ok(Self::Dflash2),
+            _ => Err("speculative must be off, auto, lookup, mtp or dflash2".into()),
         }
     }
 }

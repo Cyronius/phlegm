@@ -19,6 +19,9 @@
         },
         {
           "value": "mtp"
+        },
+        {
+          "value": "dflash2"
         }
       ],
       "scope": "per_model",
