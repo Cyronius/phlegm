@@ -13,6 +13,10 @@
 #define PHLEGM_INKLING2_VISION 1
 #endif
 #endif
+#if __has_include("open_qwen36/dflash2.hpp")
+#include "open_qwen36/dflash2.hpp"
+#define PHLEGM_DFLASH2 1
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -126,10 +130,25 @@ struct Pending {
     bool active = false;
     size_t start = 0;
     size_t rows = 0;
+    bool pass = false;          // rows ran as one engine verify pass (step_verify)
+    std::vector<int> inputs;
 };
-static void accept_rows(Core& core, Pending& pending, size_t n) {
+// The tokens the engine has run, position by position; the DFlash 2 drafter reads its context from them.
+struct Fed {
+    std::vector<int> ids;
+    void run(const std::vector<int>& more) { ids.insert(ids.end(), more.begin(), more.end()); }
+};
+static void accept_rows(Core& core, Pending& pending, size_t n, Fed& fed) {
     if (!pending.active) throw std::runtime_error("accept without a pending verify pass");
     if (n > pending.rows) throw std::runtime_error("accept past the pending rows");
+    fed.run(std::vector<int>(pending.inputs.begin(), pending.inputs.begin() + n));
+    if (pending.pass || recurrent_layers(core)) {
+        // a recurrent state cannot be rewound: a pass keeps its first n rows, a one-row step must keep its row
+        if (pending.pass) core.verify_commit(n);
+        else if (n != 1) throw std::runtime_error("a recurrent model keeps its one verified row");
+        pending.active = false;
+        return;
+    }
     const size_t pos = pending.start + n;
     if (pos != static_cast<size_t>(core.position())) core.seek(static_cast<int>(pos));
     pending.active = false;
@@ -422,6 +441,63 @@ private:
     }
 };
 #endif
+#ifdef PHLEGM_DFLASH2
+using Drafter = open_qwen36::dflash2::Proposer;
+#else
+struct Drafter {};
+#endif
+static bool qwen35_kernels(const std::string& dir) {
+    std::ifstream in(std::filesystem::path(dir) / "manifest.json");
+    if (!in) return false;
+    try { return json::parse(in).value("family", "") == "qwen35"; } catch (...) { return false; }
+}
+static void send_rows(const std::vector<int>& tokens, size_t start, const std::vector<float>& rows) {
+    json value = {{"ok", true}, {"rows", tokens.size()}, {"tokens", tokens}, {"position", start},
+                  {"logits_f32_le_bytes", rows.size() * sizeof(float)}};
+    std::cout << value.dump() << '\n';
+    std::cout.write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * sizeof(float)));
+    std::cout.flush();
+}
+// A model with recurrent layers verifies in the engine's fixed-width pass (OPEN-VERIFY-ROWS-QWEN36MOE): rows past
+// the drafts repeat the last token and are never committed. One row runs as a plain step, which is cheaper.
+static void verify_pass(Core& core, Pending& pending, const json& request, Drafter* drafter, const Fed& fed) {
+    auto tokens = request.at("tokens").get<std::vector<int>>();
+    const size_t width = core.verify_rows(), n = core.real_vocab();
+    const size_t draft = request.value("draft", size_t{0});
+    if (tokens.empty() || tokens.size() > width) throw std::runtime_error("verify takes 1 to verify_width tokens");
+    for (int id : tokens) if (id < 0 || static_cast<size_t>(id) >= n)
+        throw std::runtime_error("verify token outside the model vocabulary");
+    const size_t start = static_cast<size_t>(core.position());
+    if (draft) {
+        if (!drafter || tokens.size() != 1) throw std::runtime_error("drafts need the DFlash 2 drafter and one anchor");
+#ifdef PHLEGM_DFLASH2
+        // a context the bridge cannot name (a trial ran) drafts nothing rather than from the wrong tokens
+        if (fed.ids.size() == start) {
+            const auto more = drafter->propose(fed.ids, tokens.front(), std::min(draft, width - 1));
+            tokens.insert(tokens.end(), more.begin(), more.end());
+        }
+#endif
+    }
+    // the pass writes all its rows' KV: near the end of the context drop the bridge's own drafts
+    if (tokens.size() > 1 && start + width > core.max_ctx() && draft) tokens.resize(1);
+    if (start + (tokens.size() > 1 ? width : 1) > core.max_ctx()) throw std::runtime_error("verify exceeds context capacity");
+    std::vector<float> rows(tokens.size() * n);
+    bool pass = tokens.size() > 1;
+    if (pass) {
+        std::vector<int> padded(tokens);
+        padded.resize(width, tokens.back());
+        std::vector<int> argmax(width);
+        core.step_verify(padded.data(), argmax.data(), true);
+        for (size_t r = 0; r < tokens.size(); ++r) std::copy(core.verify_logits(r), core.verify_logits(r) + n, rows.begin() + r * n);
+    } else {
+        core.step(tokens.front(), true);
+        if (core.logits().size() < n) throw std::runtime_error("incomplete logits");
+        std::copy(core.logits().begin(), core.logits().begin() + n, rows.begin());
+    }
+    for (float v : rows) if (!std::isfinite(v)) throw std::runtime_error("nonfinite logits");
+    pending = {true, start, tokens.size(), pass, tokens};
+    send_rows(tokens, start, rows);
+}
 static void verify(Core& core, Pending& pending, const json& request) {
     const auto tokens = request.at("tokens").get<std::vector<int>>();
     if (request.value("draft", 0) != 0) throw std::runtime_error("this bridge has no drafter");
@@ -440,12 +516,8 @@ static void verify(Core& core, Pending& pending, const json& request) {
             if (!std::isfinite(logits[v])) throw std::runtime_error("nonfinite logits");
         std::copy(logits.begin(), logits.begin() + n, rows.begin() + i * n);
     }
-    pending = {true, start, tokens.size()};
-    json value = {{"ok", true}, {"rows", tokens.size()}, {"tokens", tokens}, {"position", start},
-                  {"logits_f32_le_bytes", rows.size() * sizeof(float)}};
-    std::cout << value.dump() << '\n';
-    std::cout.write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * sizeof(float)));
-    std::cout.flush();
+    pending = {true, start, tokens.size(), false, tokens};
+    send_rows(tokens, start, rows);
 }
 
 int main() {
@@ -461,6 +533,8 @@ int main() {
     std::string route;
     Mark mark;
     Pending pending;
+    Fed fed;
+    std::unique_ptr<Drafter> drafter;
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);    // image requests can carry RGB bytes
     _setmode(_fileno(stdout), _O_BINARY);  // the logits are raw bytes
@@ -507,10 +581,25 @@ int main() {
                 const auto md = std::filesystem::path(config.model_dir);
                 if (!std::filesystem::is_regular_file(md / "model.gguf") && !std::filesystem::is_regular_file(md / "model.q4nx"))
                     throw std::runtime_error("reference model directory needs model.gguf or model.q4nx");
+                // Model-dir convention: dflash2/drafter.gguf and dflash2/kernels/ turn on the DFlash 2 drafter,
+                // which needs the kernel set's verify pass (loaded only on request: it costs hardware contexts).
+                const auto draft_dir = md / "dflash2";
+                const bool want_draft = std::filesystem::is_regular_file(draft_dir / "drafter.gguf") &&
+                    std::filesystem::is_regular_file(draft_dir / "kernels/manifest.json") &&
+                    std::filesystem::is_regular_file(md / "model.gguf");
+                // dense Qwen3.5 kernel sets may carry a verify pass; it lets lookup speculate on a recurrent model
+                config.verify = want_draft || qwen35_kernels(config.kernel_dir);
                 device = std::make_unique<xrt::device>(0u);
                 core = std::make_unique<Core>(config, device.get());
                 core->set_decode_route("npu");
                 core->load_weights();
+#ifdef PHLEGM_DFLASH2
+                if (want_draft && core->verify_rows() >= 2)
+                    drafter = std::make_unique<Drafter>(*core, (draft_dir / "drafter.gguf").string(),
+                                                        (draft_dir / "kernels").string(), (md / "model.gguf").string(), false);
+#else
+                (void)want_draft;
+#endif
                 if (wanted == "sequential") route = "sequential";
                 else if (wanted == "auto") route = core->layer_major_ok() ? "layer-major" : (core->gemm_block_t() ? "gemm-block" : "sequential");
                 else if (wanted == "block" && core->gemm_block_t()) route = "gemm-block";
@@ -520,8 +609,9 @@ int main() {
                     {"real_vocab", core->real_vocab()}, {"prefill_route", route},
                     {"weights_file", core->is_gguf() ? "model.gguf" : "model.q4nx"},
                     {"recurrent_layers", recurrent_layers(*core)},
-                    {"verify_width", recurrent_layers(*core) ? 0 : kVerifyWidth}, {"verify_ref", true},
-                    {"draft", nullptr}});
+                    {"verify_width", recurrent_layers(*core) ? (core->verify_rows() >= 2 ? core->verify_rows() : 0) : kVerifyWidth},
+                    {"verify_ref", true},
+                    {"draft", drafter ? json{{"method", "dflash2"}, {"max", core->verify_rows() - 1}} : json(nullptr)}});
                 continue;
             }
 #ifdef PHLEGM_INKLING2
@@ -529,18 +619,19 @@ int main() {
 #endif
             if (!core) throw std::runtime_error("init is required before inference");
             if (command == "verify_logits") {
-                if (pending.active) accept_rows(*core, pending, request.at("accept").get<size_t>());
+                if (pending.active) accept_rows(*core, pending, request.at("accept").get<size_t>(), fed);
                 else if (request.at("accept").get<size_t>() != 0) throw std::runtime_error("accept without a pending verify pass");
-                verify(*core, pending, request);
+                if (drafter || recurrent_layers(*core)) verify_pass(*core, pending, request, drafter.get(), fed);
+                else verify(*core, pending, request);
                 continue;
             }
             if (command == "accept") {
-                accept_rows(*core, pending, request.at("n").get<size_t>());
+                accept_rows(*core, pending, request.at("n").get<size_t>(), fed);
                 reply({{"position", core->position()}});
                 continue;
             }
             if (pending.active) throw std::runtime_error("a verify pass is pending; accept it first");
-            if (command == "reset") { core->reset(); mark.valid = false; reply({}); }
+            if (command == "reset") { core->reset(); mark.valid = false; fed.ids.clear(); reply({}); }
             else if (command == "rewind") {
                 // Back to `pos` <= the position: the mark's own position (its states restored), or
                 // anywhere on a model without recurrent layers. Rows past `pos` are rewritten later.
@@ -551,19 +642,23 @@ int main() {
                 else if (pos == 0) core->reset();
                 else core->seek(static_cast<int>(pos));
                 if (mark.valid && pos < static_cast<size_t>(mark.snap.pos)) mark.valid = false;
+                if (fed.ids.size() >= pos) fed.ids.resize(pos);
                 reply({{"position", core->position()}});
             } else if (command == "prefill") {
                 const auto ids = prompt_ids(request, *core);
+                fed.run(ids);
                 reply({{"token", prefill(*core, ids, route)}});
             } else if (command == "decode") {
                 const int token = request.at("token").get<int>();
                 if (token < 0 || static_cast<size_t>(token) >= core->real_vocab()) throw std::runtime_error("invalid decode token");
                 core->step(token, true);
+                fed.run({token});
                 reply({{"token", greedy(*core)}});
             } else if (command == "prefill_logits") {
                 // Continues from the current position (a fresh request resets first). With `mark`,
                 // also saves the recurrent state there (prefill_marked) and replies with its position.
                 const auto ids = prompt_ids(request, *core);
+                fed.run(ids);
                 if (mark.valid && static_cast<size_t>(core->position()) < static_cast<size_t>(mark.snap.pos))
                     mark.valid = false;
                 if (request.contains("mark")) {
@@ -577,11 +672,13 @@ int main() {
                 const int token = request.at("token").get<int>();
                 if (token < 0 || static_cast<size_t>(token) >= core->real_vocab()) throw std::runtime_error("invalid decode token");
                 core->step(token, true);
+                fed.run({token});
                 reply_logits(json::object(), *core);
             } else if (command == "trial" || command == "survey_trial") {
                 const auto ids = prompt_ids(request, *core);
                 core->reset();                 // excluded; a trial never reuses a prompt
                 mark.valid = false;
+                fed.ids.assign(1, -1);         // a trial's tokens are not tracked: no drafts until the next reset
                 trial(request, ids, command == "survey_trial", core->max_ctx(), core->real_vocab(),
                       [&] { return prefill(*core, ids, route); },
                       [&](int token) { core->step(token, true); return greedy(*core); });

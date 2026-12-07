@@ -612,7 +612,13 @@ Explicit paths must exist. `phlegm bench` continues to require `--reference-engi
 `phlegm run` and `phlegm serve` accept `--speculative off|auto|lookup|mtp`.
 The per-model `speculative` registry field, settings overlay and
 `PHLEGM_SPECULATIVE` follow SERVER-SETTINGS precedence. The built-in default
-and every shipped registry entry are `off`. No hardware speed or exactness
+and every shipped registry entry are `off`, except `qwen3.5:4b` and
+`qwen3.5:9b`, which ship `lookup` (open-kernels qwen-dense production bar,
+2026-12-07: greedy output identical to plain decode on the NPU on two prompts
+per model, decode equal or slightly faster). A bridge model with recurrent
+layers advertises `verify_width` only when its kernel set carries the engine's
+verify pass; drafts then run in that fixed-width pass and accepted rows are
+kept with the engine's commit, since a recurrent state cannot seek back. No hardware speed or exactness
 claim is established by the Rust fake-bridge checks below; default-on requires
 the model/method's numerical, serving and paired performance gates.
 
