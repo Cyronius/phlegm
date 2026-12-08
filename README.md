@@ -6,8 +6,10 @@ phlegm started as a fix for FastFlowLM, which silently skips the full-attention 
 outputs garbage. It went on to replace FastFlowLM's closed NPU kernels with open ones, written with the IRON /
 mlir-aie toolchain. Those kernels now run whole models on the NPU, through Phlegm's C++ engine, derived from openflowlm-next.
 
-> **Status (2026-11-10):** The in-tree engine stays C++; Rust owns the CLI, server, tokenizer, sampling and tray.
-> CLI/server generation is connected to the resident C++ bridge. Local Llama 3.2 1B NPU generation and experimental kernels have hardware evidence; other models and HTTP performance still need acceptance. Tray model flows remain pending.
+Phlegm supports many popular models. See the [model list](MODELS.md) for recommended models and other supported options.
+
+> The C++ engine runs inference. Rust owns the CLI, server, tokenizer, sampling and tray.
+> Tray model flows remain pending.
 
 ## Layout
 
