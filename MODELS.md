@@ -1,6 +1,6 @@
 # Phlegm model support
 
-Phlegm runs models on AMD Ryzen AI XDNA2 NPUs. Phlegm v0.1.1 uses [Open Kernels 0.1](https://github.com/Cyronius/open-kernels/releases/tag/v0.1.0). Each model needs compatible local weights and a matching kernel bundle. See the [bridge build and run instructions](benchmarks/reference/README.md) for text models and the [image server instructions](specs/server/spec.md#server-model-switching-one-server-for-chat-images-and-embeddings-u7) for configuring image models.
+Phlegm runs models on AMD Ryzen AI XDNA2 NPUs. Phlegm v0.1.2 uses [Open Kernels v0.1.1](https://github.com/Cyronius/open-kernels/releases/tag/v0.1.1). Each model needs compatible local weights and a matching kernel bundle. See the [bridge build and run instructions](benchmarks/reference/README.md) for text models and the [image server instructions](specs/server/spec.md#server-model-switching-one-server-for-chat-images-and-embeddings-u7) for configuring image models.
 
 ## Recommended models
 
@@ -12,13 +12,13 @@ Start with these model and weight combinations. The notes describe the routes ve
 | Qwen3.5 2B, 4B and 9B | Unsloth Q4_K_S GGUF. Text generation on all three. Prompt lookup is enabled by default on 4B and 9B. |
 | Qwen3.6 35B-A3B | Unsloth UD-Q4_K_S GGUF. Text generation, including MTP draft support on the matching bundle. |
 | Gemma 4 E2B and E4B | Google QAT Q4_0 GGUF. Text generation with the matching 8-bit global KV cache bundles. |
-| Granite 4.2 3B | IBM Q4_1 GGUF. Passed the v0.1.1 runtime smoke test with a bundle built from Open Kernels commit [`22bf861`](https://github.com/Cyronius/open-kernels/commit/22bf861). The Open Kernels v0.1.0 exporter currently fails on Granite. |
+| Granite 4.2 3B | IBM Q4_1 GGUF. Use a Granite 4.2 3B bundle exported with Open Kernels v0.1.1 or later. |
 | gpt-oss 20B | ggml-org MXFP4 GGUF. Keep the publisher's `generation_config.json` alongside the tokenizer so chat can continue from reasoning to the final answer. |
 | Inkling 2 Mini | ggml-org IQ4_NL GGUF with Q8_0 tensors. Text generation and long-context validation. |
 | Ternary Bonsai 2 and 2.5 27B | PrismML PQ2_0 GGUF. Text generation. Both use the same kernel set and can use the Bonsai 2 DFlash 2 drafter. |
 | FLUX.2 [klein] 4B distilled | Q8_0 GGUF transformer with the matching text encoder, VAE and tokenizer. Image generation and single-image editing at 512 and 1024 with matching kernel bundles. |
 
-Model-by-model kernel coverage, benchmarks and known gaps are tracked in the [Open Kernels recommended-models tracker](https://github.com/Cyronius/open-kernels/blob/v0.1.0/RECOMMENDED_MODELS.md).
+Model-by-model kernel coverage, benchmarks and known gaps are tracked in the [Open Kernels recommended-models tracker](https://github.com/Cyronius/open-kernels/blob/v0.1.1/RECOMMENDED_MODELS.md).
 
 ## Supported models
 
@@ -56,4 +56,4 @@ Image coverage and limits are recorded in the [native image model notes](PLAN.md
 
 - **Trit Embed 3L** through `phlegm serve --embed-model` with its packed model, tokenizer and NPU bundle. [Embedding server instructions](specs/server/spec.md#server-embeddings-trit-embeddings)
 
-BERT embeddings and Whisper v3 Turbo have passed development validation on separate Phlegm branches. Phlegm v0.1.1 ships the Trit embedding route above. The [BERT worker](https://github.com/Cyronius/phlegm/tree/feat/bert-embedding-serve) and [Whisper transcription route](https://github.com/Cyronius/phlegm/tree/feat/whisper-production-bar) are still on their development branches.
+BERT embeddings and Whisper v3 Turbo have passed development validation on separate Phlegm branches. Phlegm v0.1.2 ships the Trit embedding route above. The [BERT worker](https://github.com/Cyronius/phlegm/tree/feat/bert-embedding-serve) and [Whisper transcription route](https://github.com/Cyronius/phlegm/tree/feat/whisper-production-bar) are still on their development branches.
