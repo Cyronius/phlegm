@@ -1,6 +1,6 @@
 {
   "qwen36moe": "qwen35moe",
-  "qwen35": "saluki",
+  "qwen35-q8": "saluki",
   "flint": "flint-blk",
   "gemma4": "gemma4moe-blk",
   "gptoss": "gptoss",

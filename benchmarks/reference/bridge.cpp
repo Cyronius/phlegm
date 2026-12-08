@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -68,12 +69,11 @@ static void run_prefill(Core& core, const std::vector<int>& ids, const std::stri
     }
 }
 
-// Image input (SERVER-IMAGE-INPUT, OPEN-VISION-BLOCK): phlegm resizes each image and expands its placeholder into
-// the image's token run; the request lists the images and their RGB8 bytes follow the JSON line on stdin. The
-// vision tower runs on the host and the prompt's rows go to the block route at their M-RoPE positions.
+// The bridge receives resized images and temporal groups in prompt order, with RGB8
+// bytes after the request line. The vision tower projects each into an M-RoPE token run.
 namespace vis = open_qwen36::vision;
 struct Vision {
-    bool on = false;
+    bool on = false, video = false;
     vis::VitConfig cfg;
     std::string weights;                       // the tower's file, loaded at the first image
     std::unique_ptr<vis::VitWeights> w;
@@ -83,58 +83,100 @@ static Vision vision;
 static json vision_info(const Core& core, const std::string& model_dir) {
     vision = Vision{};
     if (!core.has_mrope() || core.image_token_id() < 0) return nullptr;
-    const std::string file = vis::vision_weights_path(model_dir);
-    if (!std::filesystem::is_regular_file(std::filesystem::path(model_dir) / file)) return nullptr;
-    vision.cfg = vis::VitConfig::for_model_dir(model_dir);
-    vision.weights = model_dir + "/" + file;
+    const auto file = std::filesystem::path(model_dir) / vis::vision_weights_path(model_dir);
+    if (!std::filesystem::is_regular_file(file)) return nullptr;
+    vision.cfg = file.extension() == ".gguf" ? vis::VitConfig::from_gguf(file.string())
+                                           : vis::VitConfig::for_model_dir(model_dir);
+    if (vision.cfg.out != static_cast<int>(core.manifest().hidden) || !vision.cfg.deepstack.empty())
+        return nullptr;
+    vision.weights = file.string();
     vision.on = true;
-    return {{"image_token_id", core.image_token_id()}, {"patch", vision.cfg.patch}, {"merge", vision.cfg.merge},
-            {"min_pixels", vision.min_pixels}, {"max_pixels", vision.max_pixels},
-            {"mean", {0.5, 0.5, 0.5}}, {"std", {0.5, 0.5, 0.5}},
-            {"placeholder", "<|vision_start|><|image_pad|><|vision_end|>"}};
+    vision.video = core.video_token_id() >= 0 && vision.cfg.family == vis::VitFamily::Qwen3VL
+                   && vision.cfg.temporal > 0 && vision.cfg.temporal <= 8;
+    json info = {{"image_token_id", core.image_token_id()}, {"patch", vision.cfg.patch}, {"merge", vision.cfg.merge},
+                 {"min_pixels", vision.min_pixels}, {"max_pixels", vision.max_pixels},
+                 {"mean", {0.5, 0.5, 0.5}}, {"std", {0.5, 0.5, 0.5}},
+                 {"placeholder", "<|vision_start|><|image_pad|><|vision_end|>"}};
+    if (vision.video)
+        info["video"] = {{"token_id", core.video_token_id()}, {"temporal", vision.cfg.temporal},
+                         {"placeholder", "<|vision_start|><|video_pad|><|vision_end|>"}};
+    return info;
 }
-// The request's images: their RGB8 bytes follow the JSON line ("pixels_bytes" of them).
+// RGB8 payload: one still image per entry or the ordered frames of one temporal group.
 static std::vector<vis::PromptImage> read_images(const json& request) {
     std::vector<vis::PromptImage> out;
     if (!request.contains("images")) return out;
     if (!vision.on) throw std::runtime_error("this model does not accept images");
     const auto& list = request.at("images");
+    if (!list.is_array() || list.empty() || list.size() > 64)
+        throw std::runtime_error("invalid image list size");
     const size_t total = request.at("pixels_bytes").get<size_t>();
+    struct Payload {
+        int width, height, frames;
+        size_t frame_bytes;
+        bool video;
+    };
+    std::vector<Payload> payloads;
     size_t want = 0;
-    for (const auto& im : list) want += im.at("width").get<size_t>() * im.at("height").get<size_t>() * 3;
-    if (want != total || list.empty() || list.size() > 64) throw std::runtime_error("images and pixels_bytes disagree");
-    std::vector<uint8_t> bytes(total);
-    std::cin.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(total));
-    if (static_cast<size_t>(std::cin.gcount()) != total) throw std::runtime_error("short image payload");
-    const float mean[3] = {0.5f, 0.5f, 0.5f}, stdv[3] = {0.5f, 0.5f, 0.5f};
-    size_t off = 0;
     for (const auto& im : list) {
-        vis::RgbImage rgb;
-        rgb.width = im.at("width").get<int>();
-        rgb.height = im.at("height").get<int>();
-        const long long px = static_cast<long long>(rgb.width) * rgb.height;
-        if (px > 4 * vision.max_pixels) throw std::runtime_error("image larger than the bridge's pixel bound");
-        rgb.rgb.assign(bytes.begin() + off, bytes.begin() + off + static_cast<size_t>(px) * 3);
-        off += static_cast<size_t>(px) * 3;
-        out.push_back(vis::patchify(vision.cfg, rgb, mean, stdv));
+        const int width = im.at("width").get<int>(), height = im.at("height").get<int>();
+        const int factor = vision.cfg.patch * vision.cfg.merge;
+        const long long px = static_cast<long long>(width) * height;
+        if (width <= 0 || height <= 0 || width % factor || height % factor || px > 4 * vision.max_pixels)
+            throw std::runtime_error("invalid image dimensions");
+        const bool video = im.contains("frames");
+        const int count = im.value("frames", 1);
+        if (video && (!vision.video || count <= 0 || count > vision.cfg.temporal))
+            throw std::runtime_error("invalid video frame group for this model");
+        const size_t frame_bytes = static_cast<size_t>(px) * 3;
+        payloads.push_back({width, height, count, frame_bytes, video});
+        want += frame_bytes * static_cast<size_t>(count);
+    }
+    if (want != total) throw std::runtime_error("images and pixels_bytes disagree");
+    const float mean[3] = {0.5f, 0.5f, 0.5f}, stdv[3] = {0.5f, 0.5f, 0.5f};
+    for (const auto& p : payloads) {
+        std::vector<vis::RgbImage> frames;
+        for (int i = 0; i < p.frames; ++i) {
+            auto& frame = frames.emplace_back();
+            frame.width = p.width;
+            frame.height = p.height;
+            frame.rgb.resize(p.frame_bytes);
+            if (!std::cin.read(reinterpret_cast<char*>(frame.rgb.data()), static_cast<std::streamsize>(p.frame_bytes)))
+                throw std::runtime_error("short image payload");
+        }
+        if (p.video) {
+            auto groups = vis::patchify_video(vision.cfg, frames, mean, stdv);
+            out.push_back(std::move(groups.front()));
+        } else {
+            out.push_back(vis::patchify(vision.cfg, frames.front(), mean, stdv));
+        }
     }
     return out;
 }
-// The image runs of ids: [start, end) of each run of image_token_id, in order.
+// Runs of either visual token, each covering one still image or temporal group.
 static std::vector<std::pair<size_t, size_t>> image_runs(const Core& core, const std::vector<int>& ids) {
     std::vector<std::pair<size_t, size_t>> runs;
     for (size_t i = 0; i < ids.size();) {
-        if (ids[i] != core.image_token_id()) { ++i; continue; }
-        size_t j = i;
-        while (j < ids.size() && ids[j] == core.image_token_id()) ++j;
+        const int token = ids[i];
+        if (token != core.image_token_id() && (!vision.video || token != core.video_token_id())) {
+            ++i;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < ids.size() && ids[j] == token) ++j;
         runs.emplace_back(i, j);
         i = j;
     }
     return runs;
 }
+
 static void prefill_with_images(Core& core, const std::vector<int>& ids, const std::vector<vis::PromptImage>& images,
                                 const std::string& route, bool want_logits) {
     if (ids.empty()) return;
+    if (images.empty()) {
+        run_prefill(core, ids, route, want_logits);
+        return;
+    }
     if (!vision.w) {
         const auto t = Clock::now();
         vision.w = std::make_unique<vis::VitWeights>(vis::load_vit(vision.weights, vision.cfg));
@@ -463,12 +505,13 @@ int main() {
             } else if (command == "prefill_logits") {
                 // Continues from the current position (a fresh request resets first). With `mark`,
                 // also saves the recurrent state there (prefill_marked) and replies with its position.
+                const auto images = read_images(request);
                 const auto ids = prompt_ids(request, *core);
-                const auto images = read_images(request);   // the payload is read even if the prefill fails below
                 if (mark.valid && static_cast<size_t>(core->position()) < static_cast<size_t>(mark.snap.pos))
                     mark.valid = false;
-                if (!images.empty() || image_runs(*core, ids).size()) {
-                    if (images.size() != image_runs(*core, ids).size())
+                const auto runs = image_runs(*core, ids);
+                if (!images.empty() || !runs.empty()) {
+                    if (images.size() != runs.size())
                         throw std::runtime_error("the prompt's image runs and the request's images disagree");
                     if (request.contains("mark")) {
                         const size_t at = prefill_marked_images(*core, ids, images, route, request.at("mark").get<size_t>(), mark);

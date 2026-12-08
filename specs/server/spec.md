@@ -584,45 +584,65 @@ Their bridge selection checks `--bridge`, `PHLEGM_REFERENCE_BRIDGE`, an adjacent
 using the kernel manifest family, then the build-time developer checkout's bridge tree.
 Explicit paths must exist. `phlegm bench` continues to require `--reference-engine`.
 
-## SERVER-IMAGE-INPUT: Images in chat messages
+## SERVER-IMAGE-INPUT: Images and timestamped frames in chat messages
 
-A model whose bridge describes a vision tower (`init` reply `vision`: `image_token_id`, `patch`,
-`merge`, `min_pixels`, `max_pixels`, `mean`, `std`, `placeholder`; null otherwise) answers questions
-about images in `/v1/chat/completions` (`phlegm-core` `vision.rs`). Every number is the bridge's.
+A model whose bridge describes a vision tower in its `init` reply supports images in
+`/v1/chat/completions`. The bundled reference bridge can load a matching `mmproj*.gguf`
+beside a Qwen3.5 language model when the model configuration provides M-RoPE. The
+combined Qwen3.5 bundles select this bridge by default. Bridges that support video also advertise `vision.video` with a token ID, temporal patch size and placeholder.
 
-- **Request:** a message's `content` array may hold OpenAI image parts,
+- **Images.** A message's `content` array may hold OpenAI image parts,
   `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}` (or `"image_url":"<url>"`).
   `data:` URLs (base64 png, jpeg, webp, gif's first frame); `phlegm run --image FILE` (repeatable,
   before the prompt text) also takes absolute `file://` paths. http(s) URLs are HTTP 400: phlegm
-  fetches nothing. At most 8 images per request, each at most 50 MP decoded. A model without vision
-  answers an image with HTTP 400 `this model does not accept images`; an undecodable image is 400.
-- **Text:** each image part becomes the bridge's `placeholder` at its place in the message's text.
-- **Pixels:** Qwen2-VL `smart_resize` with `factor = patch * merge` (round half away from zero;
+  fetches nothing. A model without vision returns HTTP 400 `this model does not accept images`.
+  An undecodable image returns HTTP 400.
+- **Video frames.** Send
+  `{"type":"video_frames","video_frames":{"frames":[{"url":"data:image/png;base64,...","timestamp_ms":0}]}}`.
+  Frames use inline image URLs, have matching resized dimensions, and are listed in playback order
+  with nondecreasing integer millisecond timestamps. The bridge pads a short final temporal group by
+  repeating its last frame. Unsupported models, malformed frames and `video_url` return HTTP 400.
+  A request accepts up to eight still images and temporal groups combined. Each source image or frame
+  is limited to 50 MP.
+- **Text.** Each still image is represented by an image placeholder. Each video group uses a video
+  placeholder preceded by the midpoint of its frame timestamps in seconds. The prompt preserves
+  the order of text, images and video groups.
+- **Pixels.** Phlegm uses Qwen2-VL `smart_resize` with `factor = patch * merge` (round half away from zero;
   aspect ratio over 200 is an error), Catmull-Rom, RGB8 (alpha over white).
-- **Tokens:** after the template renders and tokenizes, each placeholder's single `image_token_id`
-  becomes a run of `(W/patch)*(H/patch)/merge^2` copies. The prompt must hold exactly one image token
-  per image (a user typing the placeholder text is HTTP 400). Context checks, `usage.prompt_tokens`
-  and the reuse mark count the expanded prompt.
-- **Bridge:** `prefill_logits` carries `"images":[{"width":W,"height":H},...]` and
+- **Tokens.** After the template renders and tokenizes, each visual placeholder token
+  becomes a run of `(W/patch)*(H/patch)/merge^2` copies. The prompt must hold exactly one visual token
+  per still image or video group, with the matching token ID (a stray visual token is HTTP 400).
+  Context checks, `usage.prompt_tokens` and the reuse mark count the expanded prompt.
+- **Bridge.** `prefill_logits` carries `"images":[{"width":W,"height":H},...]` and
   `"pixels_bytes":N` for the images whose runs are in the request's `prompt`, and the request line is
-  followed by exactly N bytes: each image's RGB8 pixels, row-major, concatenated in order. Without an
-  image run in `prompt` neither field is sent. The reply and every other command are unchanged.
-- **Reuse (SERVER-PROMPT-REUSE):** all of an image's tokens are alike, so the backend keeps each
-  context image's run start and pixel SHA-256: the shared prefix ends at the first image run whose
-  pixels differ or that is absent on one side; no reuse start, and no mark sent, splits an image
-  run (a start moves back to the run's start; a kept mark inside a run is not used).
-- Speculative decoding stays on; the bridge keeps positions right after an image.
+  followed by exactly N bytes of RGB8 pixels, row-major and concatenated in prompt order.
+  Video group entries also carry `"frames":F`, with their frames concatenated in playback order.
+  A text-only prefill omits both fields.
+- **Reuse (SERVER-PROMPT-REUSE).** The backend compares each run's start, dimensions and pixel
+  SHA-256 to find the shared prefix. Reuse and saved marks preserve whole visual runs.
+- The bridge carries M-RoPE positions through speculation after visual input.
 
 ### Acceptance criteria
 
 - `vision.rs`: `smart_resize_follows_qwen2_vl` (640x480, 4000x3000, 50x50, 1920x1080, 300x2, 1x300
   rejected), `content_parts_become_placeholders_and_images`, `expansion_and_runs`.
-- `server.rs` `chat_image_parts_expand_to_runs`: a data-URL PNG in a chat request reaches the backend
-  as the expanded prompt and its image; http(s), a typed image token, a broken image and a model
-  without vision are HTTP 400.
+- `server.rs` `chat_image_parts_expand_to_runs`: a data-URL PNG, JPEG and WebP in chat requests reach the backend
+  as expanded prompts and pixels. Remote URLs, stray image tokens, broken images and requests to
+  models without vision return HTTP 400.
 - `bench/reference.rs` `reuse_start_keeps_images_apart` and
   `resident_bridge_sends_images_after_the_request_line` (a fake bridge reads and hashes the pixels).
-- Hardware: untested in phlegm until the bridge side lands.
+- `server.rs` `timestamped_video_frame_orders_reach_generation`: red/blue and blue/red sequences
+  reach generation in playback order and contribute visual rows to prompt usage. A short final group
+  is forwarded, and unsupported or invalid video input returns HTTP 400.
+- The Linux hardware regression can be run with the submodule's
+  `benchmarks/reference/qwen_dense/serve_features.py` against a rebuilt reference bridge and the
+  Qwen3.5-4B and 9B combined bundles.
+
+On 2026-12-07 both models passed on Linux Strix Halo with XRT 2.21.75, Unsloth Q4_K_S
+language GGUFs, BF16 projectors and the combined bundles from open-kernels `22c61c4`.
+With a 4,096-token context and speculation off, each model identified 224×224 red and
+blue stills in PNG, JPEG and WebP, and returned both four-frame color sequences in
+order. Usage showed 90 prompt tokens for each still and 173 for each video request.
 
 ## SERVER-SPECULATIVE: Verified speculative decoding
 

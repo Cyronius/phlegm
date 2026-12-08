@@ -1,12 +1,11 @@
-//! Chat image input (SERVER-IMAGE-INPUT): OpenAI `image_url` content parts become the bridge's
-//! placeholder text, each decoded image is resized the Qwen2-VL way (`smart_resize`) to RGB8, and
-//! after tokenizing each placeholder's image token is expanded to the image's run of tokens.
-//! Every number comes from the bridge's `init` reply (`vision`); nothing here is model-specific.
+//! Chat vision input (SERVER-IMAGE-INPUT). Inline images and timestamped frame groups
+//! become placeholder text and resized RGB8 pixels. Each placeholder expands to a run
+//! of visual tokens according to the bridge's `vision` description.
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// At most this many images in one request.
+/// At most this many still images and temporal groups combined in one request.
 pub const MAX_IMAGES: usize = 8;
 /// Largest decoded image accepted, in pixels (before resizing).
 pub const MAX_SOURCE_PIXELS: u64 = 50_000_000;
@@ -24,6 +23,14 @@ pub struct VisionConfig {
     pub std: [f32; 3],
     /// Text spliced into a message for each image; it must tokenize to one `image_token_id`.
     pub placeholder: String,
+    pub video: Option<VideoConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoConfig {
+    pub token_id: u32,
+    pub temporal: usize,
+    pub placeholder: String,
 }
 
 impl VisionConfig {
@@ -37,6 +44,15 @@ impl VisionConfig {
             let f = |i: usize| a[i].as_f64().map(|x| x as f32).ok_or_else(bad);
             Ok([f(0)?, f(1)?, f(2)?])
         };
+        let video = v.get("video").filter(|v| !v.is_null()).map(|v| {
+            let token_id = v.get("token_id").and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok()).ok_or_else(bad)?;
+            let temporal = v.get("temporal").and_then(Value::as_u64)
+                .filter(|n| (1..=8).contains(n)).ok_or_else(bad)? as usize;
+            let placeholder = v.get("placeholder").and_then(Value::as_str)
+                .filter(|p| !p.is_empty()).ok_or_else(bad)?.to_owned();
+            Ok::<_, String>(VideoConfig { token_id, temporal, placeholder })
+        }).transpose()?;
         let cfg = VisionConfig {
             image_token_id: u32::try_from(uint("image_token_id")?).map_err(|_| bad())?,
             patch: u32::try_from(uint("patch")?).map_err(|_| bad())?,
@@ -46,11 +62,17 @@ impl VisionConfig {
             mean: triple("mean")?,
             std: triple("std")?,
             placeholder: v.get("placeholder").and_then(Value::as_str).ok_or_else(bad)?.to_owned(),
+            video,
         };
-        if cfg.patch == 0 || cfg.merge == 0 || cfg.min_pixels > cfg.max_pixels || cfg.placeholder.is_empty() {
+        if cfg.patch == 0 || cfg.merge == 0 || cfg.min_pixels > cfg.max_pixels || cfg.placeholder.is_empty()
+            || cfg.video.as_ref().is_some_and(|v| v.token_id == cfg.image_token_id) {
             return Err(bad());
         }
         Ok(Some(cfg))
+    }
+
+    fn is_visual_token(&self, id: u32) -> bool {
+        id == self.image_token_id || self.video.as_ref().is_some_and(|video| id == video.token_id)
     }
 
     /// Resized sides are multiples of this (patch * merge).
@@ -64,21 +86,35 @@ impl VisionConfig {
     }
 }
 
-/// One prompt image, resized and ready for the bridge: RGB8, row-major, `width * height * 3`
-/// bytes. Its position in the prompt is implied: the images' runs appear in order.
+/// One still image or temporal group, in prompt order. RGB8 bytes are row-major
+/// within each frame and concatenated in playback order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PromptImage {
     pub width: u32,
     pub height: u32,
     pub rgb: Vec<u8>,
+    /// Present for video, including a final group with just one frame.
+    pub frame_count: Option<usize>,
     /// SHA-256 of `rgb`: prompt reuse keeps an image's rows only for the same pixels.
     pub sha256: [u8; 32],
 }
 
 impl PromptImage {
     pub fn new(width: u32, height: u32, rgb: Vec<u8>) -> PromptImage {
+        Self::with_frames(width, height, rgb, None)
+    }
+
+    fn with_frames(width: u32, height: u32, rgb: Vec<u8>, frame_count: Option<usize>) -> Self {
         let sha256 = Sha256::digest(&rgb).into();
-        PromptImage { width, height, rgb, sha256 }
+        Self { width, height, rgb, frame_count, sha256 }
+    }
+
+    fn token_id(&self, cfg: &VisionConfig) -> Result<u32, String> {
+        match self.frame_count {
+            None => Ok(cfg.image_token_id),
+            Some(n) => cfg.video.as_ref().filter(|v| (1..=v.temporal).contains(&n))
+                .map(|v| v.token_id).ok_or_else(|| "invalid video frame group for this model".into()),
+        }
     }
 }
 
@@ -180,8 +216,50 @@ pub fn prepare(bytes: &[u8], cfg: &VisionConfig) -> Result<PromptImage, String> 
     Ok(PromptImage::new(wb, hb, resized.into_raw()))
 }
 
-/// A chat message's `content` as one string: text parts in order, each `image_url` part replaced
-/// by the bridge's placeholder, its image prepared and pushed onto `images`.
+/// Prepare a clip as timestamped temporal groups for Qwen's vision tower.
+fn video_content(
+    part: &Value,
+    cfg: &VisionConfig,
+    video: &VideoConfig,
+    images: &mut Vec<PromptImage>,
+    out: &mut String,
+) -> Result<(), String> {
+    let frames = part.pointer("/video_frames/frames").and_then(Value::as_array)
+        .filter(|frames| !frames.is_empty()).ok_or("video_frames.frames must be a nonempty array")?;
+    if frames.len().div_ceil(video.temporal) > MAX_IMAGES.saturating_sub(images.len()) {
+        return Err(format!("at most {MAX_IMAGES} images and video groups per request"));
+    }
+    let mut first_size = None;
+    let mut last_timestamp = None;
+    for group in frames.chunks(video.temporal) {
+        let mut rgb = Vec::new();
+        let mut first_timestamp = None;
+        for frame in group {
+            let timestamp = frame.get("timestamp_ms").and_then(Value::as_u64)
+                .ok_or("video frame timestamp_ms must be an unsigned integer")?;
+            if last_timestamp.is_some_and(|last| timestamp < last) {
+                return Err("video frame timestamps must be in playback order".into());
+            }
+            first_timestamp.get_or_insert(timestamp);
+            last_timestamp = Some(timestamp);
+            let url = frame.get("url").and_then(Value::as_str).ok_or("video frame url must be a string")?;
+            let image = prepare(&source_bytes(url, false)?, cfg)?;
+            let size = (image.width, image.height);
+            if *first_size.get_or_insert(size) != size {
+                return Err("video frames must have the same resized dimensions".into());
+            }
+            rgb.extend(image.rgb);
+        }
+        let (width, height) = first_size.unwrap();
+        let seconds = (first_timestamp.unwrap() as f64 + last_timestamp.unwrap() as f64) / 2000.0;
+        out.push_str(&format!("<{seconds:.1} seconds>"));
+        out.push_str(&video.placeholder);
+        images.push(PromptImage::with_frames(width, height, rgb, Some(group.len())));
+    }
+    Ok(())
+}
+
+/// A chat message as one string, with visual placeholders in content-part order.
 pub fn message_content(
     content: Option<&Value>,
     cfg: Option<&VisionConfig>,
@@ -195,21 +273,34 @@ pub fn message_content(
     };
     let mut out = String::new();
     for p in parts {
-        let image = p.get("image_url").filter(|_| p.get("type").and_then(Value::as_str).is_none_or(|t| t == "image_url"));
-        let Some(image) = image else {
-            if let Some(t) = p.get("text").and_then(Value::as_str) {
-                out.push_str(t);
+        match p.get("type").and_then(Value::as_str) {
+            Some("video_frames") => {
+                let (cfg, video) = cfg.and_then(|cfg| cfg.video.as_ref().map(|video| (cfg, video)))
+                    .ok_or("this model does not accept video frames")?;
+                video_content(p, cfg, video, images, &mut out)?;
+                continue;
             }
-            continue;
-        };
-        let cfg = cfg.ok_or("this model does not accept images")?;
-        if images.len() >= MAX_IMAGES {
-            return Err(format!("at most {MAX_IMAGES} images per request"));
+            Some("video_url" | "video" | "input_video") => {
+                return Err("video input requires video_frames with inline images and timestamps".into());
+            }
+            Some("input_audio" | "audio" | "audio_url" | "input_image" | "image" | "file" | "input_file") => {
+                return Err("unsupported chat media part".into());
+            }
+            _ => {}
         }
-        let url = image.as_str().or_else(|| image.get("url").and_then(Value::as_str))
-            .ok_or("image_url must be a string or an object with a url")?;
-        images.push(prepare(&source_bytes(url, allow_file)?, cfg)?);
-        out.push_str(&cfg.placeholder);
+        let kind = p.get("type").and_then(Value::as_str);
+        if kind == Some("image_url") || (kind.is_none() && p.get("image_url").is_some()) {
+            let cfg = cfg.ok_or("this model does not accept images")?;
+            if images.len() >= MAX_IMAGES {
+                return Err(format!("at most {MAX_IMAGES} images and video groups per request"));
+            }
+            let url = p.get("image_url").and_then(|image| image.as_str().or_else(|| image.get("url").and_then(Value::as_str)))
+                .ok_or("image_url must be a string or an object with a url")?;
+            images.push(prepare(&source_bytes(url, allow_file)?, cfg)?);
+            out.push_str(&cfg.placeholder);
+        } else if let Some(t) = p.get("text").and_then(Value::as_str) {
+            out.push_str(t);
+        }
     }
     Ok(out)
 }
@@ -228,19 +319,17 @@ impl Expansion {
     }
 }
 
-/// Expand each `image_token_id` in `ids` to its image's run. The count of image tokens must equal
-/// the count of images (a user typing the placeholder text must not shift the images).
+/// Expand each visual placeholder to the matching input's run, in order.
 pub fn expand(ids: &[u32], images: &[PromptImage], cfg: &VisionConfig) -> Result<Expansion, String> {
-    let found = ids.iter().filter(|&&id| id == cfg.image_token_id).count();
-    if found != images.len() {
-        return Err(format!("prompt has {found} image tokens for {} images", images.len()));
-    }
     let mut out = Vec::with_capacity(ids.len());
     let mut singles = Vec::new();
     let mut next = images.iter();
     for (at, &id) in ids.iter().enumerate() {
-        if id == cfg.image_token_id {
-            let image = next.next().unwrap();
+        if cfg.is_visual_token(id) {
+            let image = next.next().ok_or("prompt has more visual placeholders than media inputs")?;
+            if id != image.token_id(cfg)? {
+                return Err("visual placeholder does not match its media input".into());
+            }
             let n = cfg.run_len(image.width, image.height);
             if n == 0 {
                 return Err("image too small for the vision tower".into());
@@ -251,6 +340,9 @@ pub fn expand(ids: &[u32], images: &[PromptImage], cfg: &VisionConfig) -> Result
             out.push(id);
         }
     }
+    if next.next().is_some() {
+        return Err("prompt has fewer visual placeholders than media inputs".into());
+    }
     Ok(Expansion { ids: out, singles })
 }
 
@@ -259,6 +351,7 @@ pub fn expand(ids: &[u32], images: &[PromptImage], cfg: &VisionConfig) -> Result
 pub struct ImageRun {
     pub start: usize,
     pub len: usize,
+    pub size: (u32, u32),
     pub sha256: [u8; 32],
     /// Index into the request's images.
     pub image: usize,
@@ -285,21 +378,24 @@ pub fn image_runs(prompt: &[u32], images: &[PromptImage], cfg: Option<&VisionCon
     let mut at = 0;
     let mut next = images.iter().enumerate();
     while at < prompt.len() {
-        if prompt[at] != cfg.image_token_id {
+        if !cfg.is_visual_token(prompt[at]) {
             at += 1;
             continue;
         }
         let (index, image) = next.next().ok_or("prompt has more image token runs than images")?;
         if image.width == 0 || image.height == 0 || image.width % f != 0 || image.height % f != 0
-            || image.rgb.len() != image.width as usize * image.height as usize * 3
+            || image.rgb.len() != image.width as usize * image.height as usize * 3 * image.frame_count.unwrap_or(1)
         {
             return Err("prompt image is not resized for the vision tower".into());
         }
         let len = cfg.run_len(image.width, image.height);
-        if prompt.get(at..at + len).is_none_or(|s| s.iter().any(|&id| id != cfg.image_token_id)) {
+        let token = image.token_id(cfg)?;
+        if prompt.get(at..at + len).is_none_or(|s| s.iter().any(|&id| id != token))
+            || prompt.get(at + len) == Some(&token)
+        {
             return Err("prompt image token run does not match its image".into());
         }
-        runs.push(ImageRun { start: at, len, sha256: image.sha256, image: index });
+        runs.push(ImageRun { start: at, len, size: (image.width, image.height), sha256: image.sha256, image: index });
         at += len;
     }
     if next.next().is_some() {

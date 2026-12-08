@@ -570,7 +570,7 @@ fn handle_chat_body(request: Request, state: &Arc<ServerState>, legacy: bool, bo
         Ok(v) => v,
         Err(e) => { respond_json(request, 400, &json!({"error":{"message":e,"type":"invalid_request_error"}})); return; }
     };
-    // SERVER-IMAGE-INPUT: image parts become the bridge's placeholder; their images, in order.
+    // Collect still images and video groups in placeholder order.
     let mut images = Vec::new();
     let messages: Vec<ChatMessage> = if legacy { vec![] } else {
         match req_json.get("messages").and_then(Value::as_array) {
@@ -778,7 +778,7 @@ fn handle_chat_body(request: Request, state: &Arc<ServerState>, legacy: bool, bo
         }
     } else { state.tokenizer.encode(&prompt) };
     let reuse_mark = if legacy { None } else { state.tokenizer.conversation_end(&messages, &kwargs, &prompt_ids) };
-    // Each image's token becomes its run; lengths and the mark count the expanded prompt.
+    // Expand visual token runs before counting prompt tokens and mapping the reuse mark.
     let (prompt_ids, reuse_mark) = match state.vision.as_ref().map(|v| crate::vision::expand(&prompt_ids, &images, v)) {
         None => (prompt_ids, reuse_mark),
         Some(Ok(e)) => {
@@ -857,7 +857,7 @@ fn parse_message(
         .and_then(Value::as_str)
         .unwrap_or("user")
         .to_string();
-    // Text parts in order; image parts (SERVER-IMAGE-INPUT) as the placeholder. No file:// here.
+    // Keep text and visual placeholders in content-part order.
     let content = crate::vision::message_content(m.get("content"), vision, false, images)?;
     let extra = m
         .as_object()
@@ -1542,6 +1542,21 @@ print(json.dumps({'vectors': model.encode(texts).tolist(), 'tokens': sum(map(len
         assert_eq!(images, vec![(640, 480, decoded[0].sha256)]);
         let v: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(v["usage"]["prompt_tokens"], expected.len());
+        for (format, mime) in [(img::ImageFormat::Jpeg, "jpeg"), (img::ImageFormat::WebP, "webp")] {
+            let image = img::RgbImage::from_pixel(224, 224, img::Rgb([255, 0, 0]));
+            let mut bytes = Vec::new();
+            image.write_to(&mut std::io::Cursor::new(&mut bytes), format).unwrap();
+            let url = format!("data:image/{mime};base64,{}", base64::encode(bytes));
+            let body = json!({"messages":[{"role":"user", "content":[
+                {"type":"image_url", "image_url":{"url":url}}
+            ]}]}).to_string();
+            let (status, _, response) = http_request(&addr, "POST", "/v1/chat/completions", Some(&body));
+            assert_eq!(status, 200, "{response}");
+            let seen = seen.lock().unwrap();
+            let (ids, images) = seen.last().unwrap();
+            assert_eq!(ids.iter().filter(|&&id| id == 7).count(), 64);
+            assert_eq!((images[0].0, images[0].1), (256, 256));
+        }
         // Fetching, a typed image token without an image, and a broken image are client errors.
         for content in [json!([{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]),
                         json!("typed \u{7} token"),
@@ -1550,13 +1565,103 @@ print(json.dumps({'vectors': model.encode(texts).tolist(), 'tokens': sum(map(len
             let (status, _, response) = http_request(&addr, "POST", "/v1/chat/completions", Some(&body));
             assert_eq!(status, 400, "{response}");
         }
-        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap().len(), 3);
         // A model without vision.
         let addr = spawn_test_server(|_| {});
         let body = json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": png_data_url(32, 32)}}]}]}).to_string();
         let (status, _, response) = http_request(&addr, "POST", "/v1/chat/completions", Some(&body));
         assert_eq!(status, 400);
         assert!(response.contains("this model does not accept images"), "{response}");
+    }
+
+    #[test]
+    fn timestamped_video_frame_orders_reach_generation() {
+        use crate::vision::{ImageRun, VideoConfig, VisionConfig, image_runs, tests::fake_config};
+
+        type Seen = Vec<(Vec<u32>, Vec<ImageRun>, Vec<Vec<[u8; 3]>>)>;
+        struct Video(Arc<Mutex<Seen>>);
+        impl Backend for Video {
+            fn generate(&mut self, ids: &[u32], p: &mut GenParams, emit: &mut dyn FnMut(crate::backend::TokenEvent<'_>) -> std::ops::ControlFlow<()>)
+                -> Result<(), String> {
+                let runs = image_runs(ids, &p.images, self.vision().as_ref())?;
+                let colors = p.images.iter().map(|im| {
+                    im.rgb.chunks_exact(im.width as usize * im.height as usize * 3)
+                        .map(|rgb| [rgb[0], rgb[1], rgb[2]]).collect()
+                }).collect();
+                self.0.lock().unwrap().push((ids.to_vec(), runs, colors));
+                let _ = emit(crate::backend::TokenEvent { id: b'k' as u32, logits: None });
+                Ok(())
+            }
+
+            fn vision(&self) -> Option<VisionConfig> {
+                let mut cfg = fake_config(7, "\u{7}");
+                cfg.video = Some(VideoConfig { token_id: 8, temporal: 2, placeholder: "\u{8}".into() });
+                Some(cfg)
+            }
+        }
+
+        fn part(colors: &[[u8; 3]]) -> Value {
+            let frames: Vec<_> = colors.iter().enumerate().map(|(i, &color)| {
+                let mut bytes = Vec::new();
+                let image = img::RgbImage::from_pixel(224, 224, img::Rgb(color));
+                image.write_to(&mut std::io::Cursor::new(&mut bytes), img::ImageFormat::Png).unwrap();
+                json!({"timestamp_ms":i * 500, "url": format!("data:image/png;base64,{}", base64::encode(bytes))})
+            }).collect();
+            json!({"type":"video_frames", "video_frames":{"frames":frames}})
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut cfg = ServerConfig::from_env();
+        cfg.port = 0;
+        cfg.model_dir = None;
+        cfg.backend_name = "mock".into();
+        let server = bind(&cfg).unwrap();
+        let addr = server.server_addr().to_ip().unwrap().to_string();
+        std::thread::spawn({
+            let seen = seen.clone();
+            move || run(server, Box::new(Video(seen)), cfg)
+        });
+
+        let red = [255, 0, 0];
+        let blue = [0, 0, 255];
+        let request = |media| json!({"messages":[{"role":"user", "content":[
+            {"type":"text", "text":"First and last colors?"}, media
+        ]}]}).to_string();
+        let expected = |second_group: &str| {
+            let text = format!("user: First and last colors?<0.2 seconds>\u{8}<{second_group} seconds>\u{8}\nassistant:");
+            text.bytes().flat_map(|byte| vec![u32::from(byte); if byte == 8 { 64 } else { 1 }]).collect::<Vec<_>>()
+        };
+
+        for (i, (frames, second_group)) in [
+            (vec![red, red, blue, blue], "1.2"),
+            (vec![blue, blue, red, red], "1.2"),
+            (vec![red, blue, red], "1.0"),
+        ].into_iter().enumerate() {
+            let body = request(part(&frames));
+            let (status, _, response) = http_request(&addr, "POST", "/v1/chat/completions", Some(&body));
+            assert_eq!(status, 200, "{response}");
+            let response: Value = serde_json::from_str(&response).unwrap();
+            let seen = seen.lock().unwrap();
+            let (ids, runs, colors) = &seen[i];
+            assert_eq!(*ids, expected(second_group));
+            assert_eq!(response["usage"]["prompt_tokens"], ids.len());
+            assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), [64, 64]);
+            assert_eq!(colors, &frames.chunks(2).map(|group| group.to_vec()).collect::<Vec<_>>());
+        }
+
+        let mut reversed = part(&[red, blue]);
+        reversed["video_frames"]["frames"][1]["timestamp_ms"] = json!(0);
+        reversed["video_frames"]["frames"][0]["timestamp_ms"] = json!(500);
+        for media in [reversed, part(&[]), json!({"type":"video_url", "video_url":"https://example.com/video"})] {
+            let (status, _, response) = http_request(&addr, "POST", "/v1/chat/completions", Some(&request(media)));
+            assert_eq!(status, 400, "{response}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 3);
+
+        let addr = spawn_test_server(|_| {});
+        let (status, _, response) = http_request(&addr, "POST", "/v1/chat/completions", Some(&request(part(&[red, blue]))));
+        assert_eq!(status, 400, "{response}");
+        assert!(response.contains("this model does not accept video frames"), "{response}");
     }
 
     #[test]

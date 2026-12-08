@@ -28,9 +28,15 @@ fn resolve(explicit: Option<&Path>, env: Option<&Path>, exe_dir: &Path, kernels:
         std::fs::read_to_string(&index_path).map_err(|e| format!("cannot read bridge index {}: {e}", index_path.display()))?
     } else { INDEX.to_owned() };
     let map: serde_json::Value = serde_json::from_str(&index).map_err(|e| format!("invalid bridge index: {e}"))?;
-    // Stopgap (P1 S2-S7): a family listed in the index still needs its per-family bridge; the
-    // in-tree engine does not carry its patches yet. Never hand such a family to the in-tree bridge.
-    if let Some(name) = map.get(family).and_then(|v| v.as_str()) {
+    // Saluki's Q8 projections still use its dedicated bridge. Standard dense Qwen3.5
+    // bundles use the in-tree bridge, which includes the vision prefill support.
+    let quant = value.pointer("/spec/quant");
+    let qwen35_q8 = family == "qwen35" && quant.is_some_and(|q| {
+        q.as_str() == Some("q8") || q.as_object().is_some_and(|roles| roles.values().any(|q| q.as_str() == Some("q8")))
+    });
+    let indexed = (qwen35_q8.then(|| map.get("qwen35-q8")).flatten())
+        .or_else(|| map.get(family)).and_then(|v| v.as_str());
+    if let Some(name) = indexed {
         let relative = Path::new(name);
         if relative.components().any(|c| !matches!(c, std::path::Component::Normal(_))) { return Err(format!("invalid bridge index entry for {family}: {name}")); }
         let installed = exe_dir.join("bridges").join(relative).join(BINARY);
@@ -68,6 +74,17 @@ mod tests {
         assert!(run(None,None).unwrap_err().starts_with("unknown kernel family unknown"));
         std::fs::write(&in_tree, "").unwrap(); assert_eq!(run(None,None).unwrap(), in_tree);
         let adjacent = exe.join(BINARY); std::fs::write(&adjacent, "").unwrap(); assert_eq!(run(None, None).unwrap(), adjacent);
+        // Standard dense Qwen3.5 uses the adjacent bridge. Saluki's role map still
+        // resolves to its own bridge and reports when that binary is absent.
+        let manifest = kernels.join("manifest.json");
+        std::fs::write(&manifest, r#"{"family":"qwen35","spec":{"quant":"q4_1"}}"#).unwrap();
+        assert_eq!(resolve(None, None, &exe, &kernels, None, None).unwrap(), adjacent);
+        std::fs::write(&manifest, r#"{"family":"qwen35","spec":{"quant":{"attn":"q8","ffn":"q8"}}}"#).unwrap();
+        assert!(resolve(None, None, &exe, &kernels, None, None).unwrap_err().contains("saluki"));
+        let saluki = dev.join("saluki").join(BINARY);
+        std::fs::create_dir_all(saluki.parent().unwrap()).unwrap();
+        std::fs::write(&saluki, "").unwrap();
+        assert_eq!(resolve(None, None, &exe, &kernels, None, Some(&dev)).unwrap(), saluki);
         // An indexed family never falls back to the in-tree bridge, even when one sits beside phlegm.
         std::fs::write(kernels.join("manifest.json"), r#"{"family":"lfm3"}"#).unwrap();
         let err = run(None,None).unwrap_err();

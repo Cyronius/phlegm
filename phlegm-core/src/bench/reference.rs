@@ -817,7 +817,7 @@ fn reuse_start(
     let Some(recurrent) = recurrent else { return (0, Start::Reset) };
     let mut shared = context.iter().zip(prompt).take_while(|(a, b)| a == b).count();
     let same = |a: Option<&ImageRun>, b: Option<&ImageRun>| {
-        matches!((a, b), (Some(a), Some(b)) if a.len == b.len && a.sha256 == b.sha256)
+        matches!((a, b), (Some(a), Some(b)) if a.len == b.len && a.size == b.size && a.sha256 == b.sha256)
     };
     let starts = context_runs.iter().chain(prompt_runs).map(|r| r.start).filter(|&s| s < shared);
     if let Some(s) = starts
@@ -1008,7 +1008,14 @@ impl NpuBackend {
         let sent: Vec<&crate::vision::PromptImage> =
             runs.iter().filter(|r| r.start >= start).map(|r| &params.images[r.image]).collect();
         if !sent.is_empty() {
-            prefill["images"] = json!(sent.iter().map(|i| json!({"width":i.width, "height":i.height})).collect::<Vec<_>>());
+            let dimensions: Vec<_> = sent.iter().map(|i| {
+                let mut media = json!({"width":i.width, "height":i.height});
+                if let Some(n) = i.frame_count {
+                    media["frames"] = json!(n);
+                }
+                media
+            }).collect();
+            prefill["images"] = json!(dimensions);
             prefill["pixels_bytes"] = json!(sent.iter().map(|i| i.rgb.len()).sum::<usize>());
         }
         let pixels: Vec<&[u8]> = sent.iter().map(|i| i.rgb.as_slice()).collect();
@@ -1344,7 +1351,7 @@ for line in sys.stdin:
 
     #[test]
     fn reuse_start_keeps_images_apart() {
-        let run = |start, sha: u8| ImageRun { start, len: 4, sha256: [sha; 32], image: 0 };
+        let run = |start, sha: u8| ImageRun { start, len: 4, size: (64, 64), sha256: [sha; 32], image: 0 };
         // 1 2 [9 9 9 9] 3 4 5: an image at 2..6.
         let ctx = [1, 2, 9, 9, 9, 9, 3, 4, 5];
         let same = [run(2, 7)];
@@ -1389,7 +1396,8 @@ log = open({log:?}, 'a')
 pos, mark = 0, None
 LOGITS = struct.pack('<6f', 0, 0, 0, 0, 0, 10)
 VISION = {{'image_token_id': 4, 'patch': 16, 'merge': 2, 'min_pixels': 1024, 'max_pixels': 1003520,
-          'mean': [0.5, 0.5, 0.5], 'std': [0.5, 0.5, 0.5], 'placeholder': '<|vision_start|><|image_pad|><|vision_end|>'}}
+          'mean': [0.5, 0.5, 0.5], 'std': [0.5, 0.5, 0.5], 'placeholder': '<|vision_start|><|image_pad|><|vision_end|>',
+          'video': {{'token_id': 0, 'temporal': 2, 'placeholder': '<|vision_start|><|video_pad|><|vision_end|>'}}}}
 while True:
     line = sys.stdin.buffer.readline()
     if not line:
@@ -1399,7 +1407,7 @@ while True:
     cmd = r['command']
     if 'pixels_bytes' in r:
         px = sys.stdin.buffer.read(r['pixels_bytes'])
-        assert len(px) == r['pixels_bytes'] == sum(i['width'] * i['height'] * 3 for i in r['images'])
+        assert len(px) == r['pixels_bytes'] == sum(i['width'] * i['height'] * 3 * i.get('frames', 1) for i in r['images'])
         r['pixels_sha256'] = hashlib.sha256(px).hexdigest()
     log.write(json.dumps({{k: v for k, v in r.items() if k != 'model_dir' and k != 'kernel_dir'}}) + '\n'); log.flush()
     if cmd == 'init':
@@ -1479,6 +1487,15 @@ while True:
         assert_eq!(turn(&third, vec![image(3), image(2)], 9), 8);
         let sha = |v: u8, n: usize| format!("{:x}", Sha256::digest(vec![v; 64 * 32 * 3 * n]));
         let both = format!("{:x}", Sha256::digest([vec![3u8; 64 * 32 * 3], vec![2u8; 64 * 32 * 3]].concat()));
+        let video_prompt = [1, 0, 0, 3];
+        let video = |first, last| {
+            let mut group = crate::vision::PromptImage::new(64, 32, [vec![first; 6144], vec![last; 6144]].concat());
+            group.frame_count = Some(2);
+            group
+        };
+        assert_eq!(turn(&video_prompt, vec![video(1, 2)], 4), 0);
+        // Reversed pixels under the same tokens must invalidate the previous visual prefix.
+        assert_eq!(turn(&video_prompt, vec![video(2, 1)], 4), 0);
         let commands: Vec<Value> = fs::read_to_string(&log).unwrap().lines()
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
             .filter(|v| v["command"] != "init")
@@ -1495,6 +1512,14 @@ while True:
             json!({"command":"prefill_logits", "prompt":second, "mark":5,
                    "images":[{"width":64,"height":32}, {"width":64,"height":32}], "pixels_bytes":12288, "pixels_sha256":both}),
             json!({"command":"prefill_logits", "prompt":[2, 3], "mark":9}),
+            json!({"command":"reset"}),
+            json!({"command":"prefill_logits", "prompt":video_prompt, "mark":4,
+                   "images":[{"width":64,"height":32,"frames":2}], "pixels_bytes":12288,
+                   "pixels_sha256":format!("{:x}", Sha256::digest([vec![1u8; 6144], vec![2u8; 6144]].concat()))}),
+            json!({"command":"reset"}),
+            json!({"command":"prefill_logits", "prompt":video_prompt, "mark":4,
+                   "images":[{"width":64,"height":32,"frames":2}], "pixels_bytes":12288,
+                   "pixels_sha256":format!("{:x}", Sha256::digest([vec![2u8; 6144], vec![1u8; 6144]].concat()))}),
         ]);
         drop(backend);
         fs::remove_dir_all(dir).unwrap();
