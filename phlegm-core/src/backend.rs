@@ -28,6 +28,20 @@ pub struct TokenEvent<'a> {
     pub logits: Option<&'a [f32]>,
 }
 
+/// Raw image at a span of positions in the expanded prompt.
+pub struct PromptImage {
+    pub position: usize,
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+}
+
+impl PromptImage {
+    pub fn rows(&self) -> usize {
+        self.width.div_ceil(40) * self.height.div_ceil(40)
+    }
+}
+
 pub trait Backend {
     /// Generate up to `params.max_tokens` tokens from `prompt_ids`, calling
     /// `on_token` for each one (in order) as it's produced. Stops early on a
@@ -52,6 +66,21 @@ pub trait Backend {
         params: &mut GenParams,
         on_token: &mut dyn FnMut(TokenEvent<'_>) -> std::ops::ControlFlow<()>,
     ) -> Result<(), String>;
+
+    fn image_placeholder(&self) -> Option<u32> {
+        None
+    }
+
+    fn generate_with_images(
+        &mut self,
+        prompt_ids: &[u32],
+        images: &[PromptImage],
+        params: &mut GenParams,
+        on_token: &mut dyn FnMut(TokenEvent<'_>) -> std::ops::ControlFlow<()>,
+    ) -> Result<(), String> {
+        if !images.is_empty() { return Err("this backend does not accept images".into()); }
+        self.generate(prompt_ids, params, on_token)
+    }
 
     /// Tokens the backend can hold (prompt plus output), when it has a fixed context. The
     /// server bounds an open-ended request by it, as llama.cpp's server does.

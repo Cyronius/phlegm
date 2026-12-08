@@ -114,6 +114,41 @@ impl Lookup {
     }
 }
 
+/// Long drafts for a block-route verify pass: chained matches of 4 tokens, never padded.
+/// Shorter matches are common in prose and a rejected long pass costs several decode tokens.
+pub struct LongLookup;
+impl Drafter for LongLookup {
+    fn draft(&mut self, history: &[u32], max: usize) -> Draft {
+        let single = Lookup {
+            nmax: 4,
+            nmin: 4,
+            extend: false,
+        };
+        let mut work = history.to_vec();
+        let mut out = Vec::new();
+        while out.len() < max {
+            let (n, chunk) = single.lookup(&work, max - out.len());
+            if n == 0 || chunk.is_empty() {
+                break;
+            }
+            work.extend_from_slice(&chunk);
+            out.extend(chunk);
+        }
+        Draft::Tokens(out)
+    }
+}
+
+pub trait DraftPolicy {
+    fn max_draft(&mut self, remaining: usize, room: usize) -> usize;
+    /// Drafts shorter than this are dropped, and the cycle runs one row.
+    fn min_draft(&self) -> usize {
+        0
+    }
+    fn observe(&mut self, drafted: usize, accepted: usize);
+    /// A cycle's wall time: `drafted` draft rows, `emitted` tokens it produced (SERVER-SPEC-COST).
+    fn observe_time(&mut self, _drafted: usize, _emitted: usize, _ms: f64) {}
+}
+
 /// Bounded per-request backoff: halve the budget after a rejection; after a
 /// completely rejected draft, run two width-one cycles before probing again.
 /// Model drafts skip those cycles while the running acceptance stays at or above `floor`.
@@ -148,7 +183,7 @@ impl SpecPolicy {
     /// Plain steps to run before drafting is tried again once it measured slower than plain decode.
     const PROBE_AFTER: usize = 16;
     /// A cycle's wall time: `drafted` draft rows, `emitted` tokens it produced (SERVER-SPEC-COST).
-    pub fn observe_time(&mut self, drafted: usize, emitted: usize, ms: f64) {
+    fn cost_observe(&mut self, drafted: usize, emitted: usize, ms: f64) {
         let ema = |old: Option<f64>, x: f64| Some(old.map_or(x, |o| 0.8 * o + 0.2 * x));
         if drafted == 0 {
             self.plain_ms = ema(self.plain_ms, ms);
@@ -177,7 +212,12 @@ impl SpecPolicy {
             ..Self::new(width)
         }
     }
-    pub fn max_draft(&mut self, remaining: usize, room: usize) -> usize {
+}
+impl DraftPolicy for SpecPolicy {
+    fn observe_time(&mut self, drafted: usize, emitted: usize, ms: f64) {
+        self.cost_observe(drafted, emitted, ms);
+    }
+    fn max_draft(&mut self, remaining: usize, room: usize) -> usize {
         if self.cooldown > 0 {
             self.cooldown -= 1;
             return 0;
@@ -186,7 +226,7 @@ impl SpecPolicy {
             .min(remaining.saturating_sub(1))
             .min(room.saturating_sub(1))
     }
-    pub fn observe(&mut self, drafted: usize, accepted: usize) {
+    fn observe(&mut self, drafted: usize, accepted: usize) {
         if drafted == 0 {
             return;
         }
@@ -198,6 +238,64 @@ impl SpecPolicy {
             }
         } else {
             self.budget = (self.budget + 1).min(self.ceiling);
+        }
+    }
+}
+
+/// Pacing for long drafts. A pass has a large fixed cost, so it pays only when most of a long draft is
+/// accepted. After a pass that accepts less than half, plain decode runs for a cooldown that doubles each
+/// time (8 to 256 tokens), which bounds the loss on text that does not repeat.
+pub struct LongPolicy {
+    floor: usize,
+    ceiling: usize,
+    budget: usize,
+    cooldown: usize,
+    penalty: usize,
+}
+impl LongPolicy {
+    pub fn new(min_rows: usize, max_rows: usize) -> Self {
+        let ceiling = max_rows.saturating_sub(1);
+        Self {
+            floor: min_rows.saturating_sub(1).clamp(1, ceiling.max(1)),
+            ceiling,
+            budget: ceiling,
+            cooldown: 0,
+            penalty: 8,
+        }
+    }
+}
+impl DraftPolicy for LongPolicy {
+    fn max_draft(&mut self, remaining: usize, room: usize) -> usize {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return 0;
+        }
+        let k = self
+            .budget
+            .min(remaining.saturating_sub(1))
+            .min(room.saturating_sub(1));
+        if k < self.floor {
+            0
+        } else {
+            k
+        }
+    }
+    fn min_draft(&self) -> usize {
+        self.floor
+    }
+    fn observe(&mut self, drafted: usize, accepted: usize) {
+        if drafted == 0 {
+            return;
+        }
+        if accepted == drafted {
+            self.budget = (self.budget * 2 + 1).min(self.ceiling);
+            self.penalty = 8;
+        } else if accepted * 2 >= drafted {
+            self.budget = (self.budget / 2).max(self.floor);
+        } else {
+            self.budget = self.floor;
+            self.cooldown = self.penalty;
+            self.penalty = (self.penalty * 2).min(256);
         }
     }
 }
@@ -291,5 +389,34 @@ mod tests {
         assert_eq!(p.max_draft(20, 20), 0);
         assert_eq!(p.max_draft(20, 20), 0);
         assert_eq!(p.max_draft(20, 20), 1);
+    }
+    #[test]
+    fn long_lookup_chains_without_padding() {
+        let mut d = LongLookup;
+        let Draft::Tokens(t) = d.draft(&[7, 1, 2, 3, 4, 9, 1, 2, 3, 4], 10) else { panic!() };
+        assert_eq!(t, vec![9, 1, 2, 3, 4, 9, 1, 2, 3, 4]);
+        let Draft::Tokens(t) = d.draft(&[1, 2, 3, 5, 1, 2, 3], 10) else { panic!() };
+        assert!(t.is_empty(), "three-token matches do not start a long draft");
+    }
+    #[test]
+    fn long_policy_drops_short_drafts_and_cools_down() {
+        let mut p = LongPolicy::new(16, 64);
+        assert_eq!(p.min_draft(), 15);
+        assert_eq!(p.max_draft(100, 100), 63);
+        assert_eq!(p.max_draft(10, 100), 0);
+        p.observe(63, 40);
+        assert_eq!(p.max_draft(100, 100), 31);
+        p.observe(31, 31);
+        assert_eq!(p.max_draft(100, 100), 63);
+        p.observe(63, 3);
+        for _ in 0..8 {
+            assert_eq!(p.max_draft(100, 100), 0);
+        }
+        assert_eq!(p.max_draft(100, 100), 15);
+        p.observe(15, 0);
+        for _ in 0..16 {
+            assert_eq!(p.max_draft(100, 100), 0);
+        }
+        assert_eq!(p.max_draft(100, 100), 15);
     }
 }

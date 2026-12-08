@@ -313,6 +313,7 @@ fn scripted_request(text: &str, req: Value, reasoning: Option<Reasoning>) -> (St
                 request,
                 &state,
                 vec![1],
+                Vec::new(),
                 GenParams {
                     speculative: Default::default(),
                     max_tokens: 1000,
@@ -746,6 +747,7 @@ fn six_cpu_protocol_fixtures_stream_with_reasoning_and_validated_calls() {
                 server.recv().unwrap(),
                 &state,
                 vec![1],
+                Vec::new(),
                 GenParams {
                     speculative: Default::default(),
                     max_tokens: 1000,

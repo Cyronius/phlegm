@@ -143,12 +143,103 @@ pub fn harmony_progress(text: &str) -> (String, String) {
     (reasoning, answer)
 }
 
+fn without_partial_marker<'a>(text: &'a str, marker: &str) -> &'a str {
+    let end = (1..marker.len().min(text.len() + 1))
+        .rev()
+        .find(|&n| text.is_char_boundary(text.len() - n) && marker.starts_with(&text[text.len() - n..]))
+        .map_or(text.len(), |n| text.len() - n);
+    &text[..end]
+}
+
+fn inkling_tojson(
+    value: minijinja::Value,
+    kwargs: minijinja::value::Kwargs,
+) -> Result<minijinja::Value, minijinja::Error> {
+    use serde::Serialize;
+    use std::io::{self, Write};
+
+    // Inkling's template controls the exact separators in tool declarations
+    // and arguments. Preserve the publisher's unescaped Unicode and JSON.
+    struct Format<'a> {
+        item: &'a str,
+        key: &'a str,
+    }
+    impl serde_json::ser::Formatter for Format<'_> {
+        fn begin_array_value<W: ?Sized + Write>(&mut self, out: &mut W, first: bool) -> io::Result<()> {
+            if first { Ok(()) } else { out.write_all(self.item.as_bytes()) }
+        }
+        fn begin_object_key<W: ?Sized + Write>(&mut self, out: &mut W, first: bool) -> io::Result<()> {
+            self.begin_array_value(out, first)
+        }
+        fn begin_object_value<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
+            out.write_all(self.key.as_bytes())
+        }
+    }
+
+    let separators: Option<Vec<String>> = kwargs.get("separators")?;
+    let sort_keys: Option<bool> = kwargs.get("sort_keys")?;
+    kwargs.assert_all_used()?;
+    let err = |message: String| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, message);
+    let (item, key) = match separators.as_deref() {
+        None => (", ", ": "),
+        Some([item, key]) => (item.as_str(), key.as_str()),
+        _ => return Err(err("JSON separators must contain an item and a key separator".into())),
+    };
+    let mut json = serde_json::to_value(value).map_err(|e| err(e.to_string()))?;
+    if sort_keys.unwrap_or(false) {
+        json.sort_all_objects();
+    }
+    let mut out = Vec::new();
+    json.serialize(&mut serde_json::Serializer::with_formatter(&mut out, Format { item, key }))
+        .map_err(|e| err(e.to_string()))?;
+    let text = String::from_utf8(out).map_err(|e| err(e.to_string()))?;
+    Ok(minijinja::Value::from_safe_string(text))
+}
+
+fn inkling_progress(mut text: &str) -> (String, String) {
+    const MODEL: &str = "<|message_model|>";
+    const THINK: &str = "<|content_thinking|>";
+    const TEXT: &str = "<|content_text|>";
+    const END: &str = "<|end_message|>";
+    const STOP: &str = "<|content_model_end_sampling|>";
+    let mut reasoning = String::new();
+    let mut answer = String::new();
+    while !text.is_empty() {
+        let frame = text.trim_start();
+        if MODEL.starts_with(frame) || STOP.starts_with(frame) || frame.starts_with(STOP) {
+            break;
+        }
+        let body = frame.strip_prefix(MODEL).unwrap_or(frame);
+        let (out, body) = if let Some(rest) = body.strip_prefix(THINK) {
+            (&mut reasoning, rest)
+        } else if let Some(rest) = body.strip_prefix(TEXT) {
+            (&mut answer, rest)
+        } else if THINK.starts_with(body) || TEXT.starts_with(body) {
+            break;
+        } else {
+            // Keep unframed output visible. Other frame types belong to the tool parser.
+            answer.push_str(text);
+            break;
+        };
+        if let Some((value, tail)) = body.split_once(END) {
+            out.push_str(value);
+            text = tail;
+        } else {
+            out.push_str(without_partial_marker(body, END));
+            break;
+        }
+    }
+    (reasoning, answer)
+}
+
 /// How a model's chat template marks reasoning apart from the answer, read from the model's own
 /// files at load (`Tokenizer::load`), never from its name.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReasoningFormat {
     /// GPT-OSS's harmony channels (`harmony_progress` / `harmony_split`).
     Harmony,
+    /// Inkling's model messages carry distinct thinking and text tags.
+    Inkling,
     /// A reasoning block between two markers ahead of the answer: Gemma 4's
     /// `<|channel>thought\n ... <channel|>` (its tokenizer_config `response_template`), Qwen3.5's
     /// `<think> ... </think>` (its chat template).
@@ -168,7 +259,7 @@ impl Reasoning {
     pub fn for_prompt(format: ReasoningFormat, prompt: &str) -> Reasoning {
         let opened_by_prompt = match &format {
             ReasoningFormat::Tagged { open, .. } => prompt.trim_end().ends_with(open.trim_end()),
-            ReasoningFormat::Harmony => false,
+            ReasoningFormat::Harmony | ReasoningFormat::Inkling => false,
         };
         Reasoning { format, opened_by_prompt }
     }
@@ -199,17 +290,8 @@ impl Reasoning {
     fn derive(&self, text: &str, partial: bool) -> (String, String) {
         let (open, close) = match &self.format {
             ReasoningFormat::Harmony => return harmony_progress(text),
+            ReasoningFormat::Inkling => return inkling_progress(text),
             ReasoningFormat::Tagged { open, close } => (open.trim_end(), close.as_str()),
-        };
-        // Drop a trailing piece of text that may be the start of `marker`.
-        let hold = |t: &'_ str, marker: &str| -> usize {
-            if !partial {
-                return t.len();
-            }
-            (1..marker.len().min(t.len() + 1))
-                .rev()
-                .find(|&n| t.is_char_boundary(t.len() - n) && marker.starts_with(&t[t.len() - n..]))
-                .map_or(t.len(), |n| t.len() - n)
         };
         let lead = text.trim_start();
         let inside = if self.opened_by_prompt {
@@ -226,7 +308,10 @@ impl Reasoning {
                 inside[..i].trim_start().to_owned(),
                 inside[i + close.len()..].trim_start().to_owned(),
             ),
-            None => (inside[..hold(inside, close)].trim_start().to_owned(), String::new()),
+            None => {
+                let inside = if partial { without_partial_marker(inside, close) } else { inside };
+                (inside.trim_start().to_owned(), String::new())
+            }
         }
     }
 }
@@ -454,6 +539,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn inkling_tool_json_preserves_the_publishers_compact_format() {
+        let mut env = Environment::new();
+        env.add_filter("tojson", inkling_tojson);
+        let value = env
+            .render_str(
+                r#"{{ tools | tojson(sort_keys=true, separators=(",", ":")) }}"#,
+                minijinja::context! { tools => json!([{"z":[2,3],"a":"☑<>&"}]) },
+            )
+            .unwrap();
+        assert_eq!(value, r#"[{"a":"☑<>&","z":[2,3]}]"#);
+    }
+
+    #[test]
+    fn inkling_messages_stream_reasoning_and_content_separately() {
+        let r = Reasoning::for_prompt(ReasoningFormat::Inkling, "user prompt");
+        let text = "<|message_model|><|content_thinking|>Plan ☑.<|end_message|><|message_model|><|content_text|>OK.<|end_message|>";
+        let mut previous = (String::new(), String::new());
+        for at in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+            let next = r.progress(&text[..at]);
+            assert!(next.0.starts_with(&previous.0) && next.1.starts_with(&previous.1));
+            previous = next;
+        }
+        assert_eq!(previous, ("Plan ☑.".into(), "OK.".into()));
+        assert_eq!(r.split("<|message_model|><|content_text|>OK.<|end_message|>"), (String::new(), "OK.".into()));
+        assert_eq!(r.split("<|message_model|><|content_thinking|>Cut short"), ("Cut short".into(), String::new()));
+    }
+
+    #[test]
     fn strftime_utc_matches_known_dates() {
         assert_eq!(strftime_utc("%Y-%m-%d", 0), "1970-01-01");
         assert_eq!(strftime_utc("%Y-%m-%d %H:%M:%S", 1_793_404_800 + 3723), "2026-10-31 01:02:03");
@@ -537,6 +650,11 @@ pub struct Tokenizer {
     eos_ids: std::collections::HashSet<u32>,
 }
 
+/// Load the tokenizer for an exact GGUF weight file without a chat template.
+pub(crate) fn load_gguf_encoder(file: &Path) -> Result<HfTokenizer, String> {
+    gguf_tokenizer::load_file(file).map(|(encoder, _)| encoder)
+}
+
 impl Tokenizer {
     /// Load tokenizer files and the model chat template from a model directory.
     pub fn load(model_dir: &Path) -> Result<Tokenizer, String> {
@@ -594,7 +712,11 @@ impl Tokenizer {
                 .and_then(Value::as_str)
                 .ok_or("model needs chat_template.jinja or tokenizer_config.json chat_template")?
                 .to_owned(),
-        };
+        }
+        // Transformers marks assistant spans for training. Preserve the whitespace
+        // controls while treating these markers as comments during inference.
+        .replace("{%- generation -%}", "{#- generation -#}")
+        .replace("{%- endgeneration -%}", "{#- endgeneration -#}");
         let mut env = Environment::new();
         if let Some(token) = &bos_token {
             env.add_global("bos_token", token.clone());
@@ -651,6 +773,9 @@ impl Tokenizer {
         let thinking = config.pointer("/response_template/fields/thinking");
         let reasoning = if template_src.contains("<|channel|>") {
             Some(ReasoningFormat::Harmony)
+        } else if template_src.contains("<|content_thinking|>") && template_src.contains("<|content_text|>")
+            && template_src.contains("<|message_model|>") && template_src.contains("<|end_message|>") {
+            Some(ReasoningFormat::Inkling)
         } else if let (Some(open), Some(close)) = (
             thinking.and_then(|t| t.get("open")).and_then(Value::as_str),
             thinking.and_then(|t| t.get("close")).and_then(Value::as_str),
@@ -662,6 +787,9 @@ impl Tokenizer {
             None
         };
         let tool_format = crate::tool_calls::Format::of(&template_src);
+        if tool_format == Some(crate::tool_calls::Format::Inkling) {
+            env.add_filter("tojson", inkling_tojson);
+        }
         let template_vars = TemplateVars::of(&template_src);
         env.add_template_owned("chat", hf_generation_tags(&template_src))
             .map_err(|e| format!("compiling chat_template.jinja: {e}"))?;
@@ -787,6 +915,7 @@ impl Tokenizer {
     pub fn think_end_id(&self) -> Option<u32> {
         match &self.reasoning {
             Some(ReasoningFormat::Tagged { close, .. }) => self.tk.token_to_id(close),
+            Some(ReasoningFormat::Inkling) => self.tk.token_to_id("<|end_message|>"),
             _ => None,
         }
     }
@@ -846,10 +975,23 @@ impl Tokenizer {
         add_generation_prompt: bool,
         kwargs: &Map<String, Value>,
     ) -> Result<String, String> {
+        self.render_chat_with_contents(messages, &[], add_generation_prompt, kwargs)
+    }
+
+    pub(crate) fn render_chat_with_contents(
+        &self,
+        messages: &[ChatMessage],
+        contents: &[Option<Value>],
+        add_generation_prompt: bool,
+        kwargs: &Map<String, Value>,
+    ) -> Result<String, String> {
         let tmpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
         let mut msgs = Vec::new();
-        for m in messages {
+        for (index, m) in messages.iter().enumerate() {
             let mut msg = serde_json::to_value(m).map_err(|e| e.to_string())?;
+            if let Some(Some(content)) = contents.get(index) {
+                msg["content"] = content.clone();
+            }
             if msg
                 .get("tool_calls")
                 .is_some_and(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))

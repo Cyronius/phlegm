@@ -25,8 +25,9 @@ const BRIDGE_SOURCE: &[u8] = include_bytes!("../../../benchmarks/reference/bridg
 pub const ENGINE_TREE_SHA256: &str = env!("PHLEGM_ENGINE_TREE_SHA256");
 /// Rows a protocol 2 verify pass may carry: the emitted token plus up to 15 drafts.
 pub const MAX_VERIFY_WIDTH: u64 = 16;
-/// A reply's logits: up to MAX_VERIFY_WIDTH rows of a vocabulary of up to 512Ki tokens.
-const MAX_LOGIT_BYTES: u64 = MAX_VERIFY_WIDTH * 512 * 1024 * 4;
+/// A reply's logits: up to MAX_VERIFY_WIDTH rows of a vocabulary of up to 512Ki tokens, or an Inkling 2 long
+/// verify pass of up to 64 rows of its 200,058-token vocabulary (51.2 MB).
+const MAX_LOGIT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -405,6 +406,10 @@ impl Process {
         write().map_err(|e| format!("writing reference request: {e}"))?;
         self.receive_with_payload()
     }
+
+    fn request_with_input(&mut self, value: Value, data: &[u8]) -> Result<(Value, Vec<u8>), String> {
+        self.request_with_bytes(value, &[data])
+    }
 }
 
 impl Drop for Process {
@@ -421,6 +426,7 @@ pub struct ReferenceBackend {
     model: ModelInfo,
     runtime: RuntimeInfo,
     tokenizer: tokenizers::Tokenizer,
+    tokenizer_path: PathBuf,
     options: ReferenceOptions,
     _lock: NpuLock,
 }
@@ -438,21 +444,33 @@ impl ReferenceBackend {
         }
         let build = build_info(&options.bridge)?;
         crate::gguf::preflight_direct_route(&options.model_dir, &options.kernel_dir)?;
-        let tokenizer_path = options.model_dir.join("tokenizer.json");
-        let tokenizer =
-            tokenizers::Tokenizer::from_file(&tokenizer_path).map_err(|e| e.to_string())?;
         let weight_name = if options.model_dir.join("model.q4nx").is_file() {
             "model.q4nx"
         } else {
             "model.gguf"
         };
+        let weights_path = options.model_dir.join(weight_name);
+        let tokenizer_path = tokenizer_source(&options.model_dir, weight_name)?;
+        let native_tokenizer = tokenizer_path == weights_path;
+        let tokenizer = if native_tokenizer {
+            crate::tokenizer::load_gguf_encoder(&weights_path)?
+        } else {
+            tokenizers::Tokenizer::from_file(&tokenizer_path).map_err(|e| e.to_string())?
+        };
         eprintln!("Hashing model, tokenizer, and kernels (outside benchmark timers)...");
+        let weights_sha256 = hash_file(&weights_path)?;
+        // The whole GGUF is the source for both weights and the embedded tokenizer.
+        let tokenizer_sha256 = if native_tokenizer {
+            weights_sha256.clone()
+        } else {
+            hash_file(&tokenizer_path)?
+        };
         let model = ModelInfo {
             id: options.model_id.clone(),
             revision: options.model_revision.clone(),
             quantization: options.quantization.clone(),
-            weights_sha256: hash_file(&options.model_dir.join(weight_name))?,
-            tokenizer_sha256: hash_file(&tokenizer_path)?,
+            weights_sha256,
+            tokenizer_sha256,
         };
         let kernels = kernel_hash(&options.kernel_dir)?;
         let model_config_sha256 = optional_hash(&options.model_dir.join("config.json"))?;
@@ -518,6 +536,7 @@ impl ReferenceBackend {
             model,
             runtime,
             tokenizer,
+            tokenizer_path,
             options,
             _lock: lock,
         })
@@ -530,10 +549,11 @@ impl ReferenceBackend {
             .reference
             .as_ref()
             .ok_or("missing reference provenance")?;
-        if hash_file(&self.options.model_dir.join(&weights.weights_file))?
-            != self.model.weights_sha256
-            || hash_file(&self.options.model_dir.join("tokenizer.json"))?
-                != self.model.tokenizer_sha256
+        let weights_path = self.options.model_dir.join(&weights.weights_file);
+        if hash_file(&weights_path)? != self.model.weights_sha256
+            || tokenizer_source(&self.options.model_dir, &weights.weights_file)? != self.tokenizer_path
+            || (self.tokenizer_path != weights_path
+                && hash_file(&self.tokenizer_path)? != self.model.tokenizer_sha256)
             || kernel_hash(&self.options.kernel_dir)? != self.runtime.kernel_sha256
             || optional_hash(&self.options.model_dir.join("config.json"))?
                 != weights.model_config_sha256
@@ -552,6 +572,15 @@ impl ReferenceBackend {
             return Err("NPU power mode changed during the benchmark; discard this run".into());
         }
         Ok(())
+    }
+}
+
+fn tokenizer_source(dir: &Path, weights_file: &str) -> Result<PathBuf, String> {
+    let json = dir.join("tokenizer.json");
+    if weights_file == "model.gguf" && !json.try_exists().map_err(|e| e.to_string())? {
+        Ok(dir.join(weights_file))
+    } else {
+        Ok(json)
     }
 }
 
@@ -765,14 +794,21 @@ mod tests {
     }
 }
 
+/// Bounds one reply's logits; a 64-row long verify pass of a 200K vocabulary is 51 MB.
+
 /// Resident generation backend using the same verified C++ bridge as Phlegm Bench.
 /// Rust owns sampling and the device lock; the C++ child owns XRT resources.
 pub struct NpuBackend {
     verify_width: usize,
+    /// (min_rows, max_rows) of the bridge's long verify passes for lookup drafts.
+    long_verify: Option<(usize, usize)>,
     draft_max: usize,
+    dspark: bool,
     process: Process,
     context_capacity: usize,
     real_vocab: usize,
+    prefill_chunk: Option<usize>,
+    image_placeholder: Option<u32>,
     _lock: NpuLock,
     /// SERVER-PROMPT-REUSE: whether the model has recurrent layers (None: reuse is off, or the
     /// bridge predates it), the tokens at the bridge's positions [0, len), its mark, and the
@@ -900,6 +936,10 @@ impl NpuBackend {
             .and_then(Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
             .ok_or("missing real vocabulary")?;
+        let prefill_chunk = hello.get("prefill_chunk").map(|value| {
+            value.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)
+                .ok_or("invalid NPU prefill chunk size")
+        }).transpose()?;
         if context_capacity != options.context_capacity || real_vocab == 0 {
             return Err("NPU engine loaded unexpected capacity or vocabulary".into());
         }
@@ -909,16 +949,34 @@ impl NpuBackend {
             .and_then(Value::as_u64)
             .filter(|_| reuse)
             .map(|n| n > 0);
+        let dspark = process.protocol == 2 && hello["draft"]["method"] == "dspark";
+        let verify_limit = if dspark { 8 } else { MAX_VERIFY_WIDTH };
+        let verify_width = if process.protocol == 2 {
+            hello["verify_width"].as_u64().unwrap_or(0).min(verify_limit) as usize
+        } else { 0 };
+        let draft_max = if dspark || hello["draft"]["method"] == "mtp" {
+            hello["draft"]["max"].as_u64().unwrap_or(0).min((verify_width.saturating_sub(1)) as u64) as usize
+        } else { 0 };
+        if dspark && (draft_max == 0 || recurrent.is_some()) {
+            return Err("invalid DSpark bridge capabilities".into());
+        }
+        let long_verify = (process.protocol == 2 && !dspark && draft_max == 0 && verify_width > 0)
+            .then(|| Some((hello["long_verify"]["min_rows"].as_u64()?, hello["long_verify"]["max_rows"].as_u64()?)))
+            .flatten()
+            .map(|(min, max)| (min as usize, max.min(256) as usize))
+            .filter(|&(min, max)| min >= 2 && min <= max && max > verify_width
+                && (max * real_vocab * 4) as u64 <= MAX_LOGIT_BYTES);
         Ok(Self {
-            verify_width: if process.protocol == 2 {
-                hello.get("verify_width").and_then(Value::as_u64).unwrap_or(0).min(MAX_VERIFY_WIDTH) as usize
-            } else { 0 },
-            draft_max: if hello["draft"]["method"] == "mtp" {
-                hello["draft"]["max"].as_u64().unwrap_or(0).min(3) as usize
-            } else { 0 },
+            verify_width,
+            long_verify,
+            draft_max,
+            dspark,
             process,
             context_capacity,
             real_vocab,
+            prefill_chunk,
+            image_placeholder: hello.get("image_placeholder").and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok()).filter(|&n| (n as usize) < real_vocab),
             _lock: lock,
             recurrent,
             context: Vec::new(),
@@ -956,6 +1014,17 @@ impl NpuBackend {
 }
 
 impl NpuBackend {
+    fn wants_dspark(&self, params: &GenParams) -> bool {
+        self.dspark && params.speculative == crate::speculative::SpeculativeMode::Auto && params.max_tokens > 1
+    }
+
+    fn reset_for_generation(&mut self, dspark: bool) -> Result<(), String> {
+        let mut reset = json!({"command":"reset"});
+        if dspark { reset["dspark"] = json!(true); }
+        self.process.request(reset)?;
+        Ok(())
+    }
+
     fn generate_with_drafter(
         &mut self,
         prompt_ids: &[u32],
@@ -984,7 +1053,7 @@ impl NpuBackend {
         let (start, how) = reuse_start(&context, &context_images, old_mark, self.recurrent, prompt_ids, &runs);
         let kept_mark = match how {
             Start::Reset => {
-                self.process.request(json!({"command":"reset"}))?;
+                self.reset_for_generation(self.wants_dspark(params))?;
                 None
             }
             Start::Append => old_mark,
@@ -993,7 +1062,6 @@ impl NpuBackend {
                 old_mark.filter(|&m| m <= pos)
             }
         };
-        let mut prefill = json!({"command":"prefill_logits", "prompt":&prompt_ids[start..]});
         // A model with recurrent layers saves their state at the conversation's end (or the
         // prompt's), where the next turn's prompt will part from this one.
         // The mark never splits an image run (SERVER-IMAGE-INPUT).
@@ -1001,6 +1069,20 @@ impl NpuBackend {
             params.reuse_mark.map(|k| outside_runs(&runs, k))
                 .filter(|&k| k > start && k <= prompt_ids.len()).unwrap_or(prompt_ids.len())
         });
+        let mut sent = start;
+        if let Some(chunk) = self.prefill_chunk.filter(|_| want_mark.is_none()) {
+            // Give each bridge block its own timeout and compute the head only
+            // after the last part of the prompt.
+            while prompt_ids.len() - sent > chunk {
+                let end = sent + chunk;
+                let ack = self.process.request(json!({"command":"prefill_chunk", "prompt":&prompt_ids[sent..end]}))?;
+                if ack.get("position").and_then(Value::as_u64) != Some(end as u64) {
+                    return Err("NPU engine acknowledged an unexpected prefill position".into());
+                }
+                sent = end;
+            }
+        }
+        let mut prefill = json!({"command":"prefill_logits", "prompt":&prompt_ids[sent..]});
         if let Some(k) = want_mark {
             prefill["mark"] = json!(k);
         }
@@ -1020,7 +1102,7 @@ impl NpuBackend {
         }
         let pixels: Vec<&[u8]> = sent.iter().map(|i| i.rgb.as_slice()).collect();
         let (reply, bytes) = self.process.request_with_bytes(prefill, &pixels)?;
-        let mut logits = self.logits_of(&bytes)?;
+        let logits = self.logits_of(&bytes)?;
         self.mark = match want_mark {
             Some(_) => Some(
                 reply
@@ -1041,6 +1123,14 @@ impl NpuBackend {
         if let Some(mut drafter) = drafter {
             return self.generate_speculative(prompt_ids, params, on_token, logits, drafter.as_mut());
         }
+        self.sample_logits(logits, prompt_ids, params, on_token, true)
+    }
+
+    fn sample_logits(
+        &mut self, mut logits: Vec<f32>, prompt_ids: &[u32], params: &mut GenParams,
+        on_token: &mut dyn FnMut(crate::backend::TokenEvent<'_>) -> std::ops::ControlFlow<()>,
+        reuse_context: bool,
+    ) -> Result<(), String> {
         let mut history: Vec<i64> = prompt_ids.iter().map(|&id| i64::from(id)).collect();
         for index in 0..params.max_tokens {
             let next = params.sampler.try_sample(&logits, &history)? as u32;
@@ -1052,12 +1142,80 @@ impl NpuBackend {
             if index + 1 < params.max_tokens {
                 let context = std::mem::take(&mut self.context);
                 logits = self.logits(json!({"command":"decode_logits", "token":next}))?;
-                self.context = context;
-                self.context.push(next);
+                if reuse_context {
+                    self.context = context;
+                    self.context.push(next);
+                }
             }
         }
         Ok(())
     }
+
+    fn prefill_with_images(
+        &mut self, prompt: &[u32], images: &[crate::backend::PromptImage], budget: usize, dspark: bool,
+    ) -> Result<Vec<f32>, String> {
+        self._lock.ensure_held()?;
+        let placeholder = self.image_placeholder.ok_or("this NPU model does not accept images")?;
+        let chunk = self.prefill_chunk.ok_or("image prefill requires a chunk size")?;
+        if prompt.is_empty() || budget == 0 || prompt.len().checked_add(budget - 1).is_none_or(|n| n > self.context_capacity)
+            || prompt.iter().any(|&id| id as usize >= self.real_vocab) {
+            return Err("prompt or output count exceeds the NPU model's context/vocabulary".into());
+        }
+        let mut previous_end = 0;
+        for image in images {
+            if !(40..=4096).contains(&image.width) || !(40..=4096).contains(&image.height)
+                || image.rgb.len() != 3 * image.width * image.height || image.position < previous_end {
+                return Err("invalid image span".into());
+            }
+            previous_end = image.position.checked_add(image.rows()).ok_or("image span overflow")?;
+            if !prompt.get(image.position..previous_end).is_some_and(|span| span.iter().all(|&id| id == placeholder)) {
+                return Err("image span does not match the prompt".into());
+            }
+        }
+        // Image bytes are absent from the token cache key. A media request starts fresh and
+        // leaves no reusable token prefix for the next request.
+        self.context.clear();
+        self.mark = None;
+        self.reused = 0;
+        self.reset_for_generation(dspark)?;
+        let mut sent = 0;
+        for image in images {
+            while sent < image.position {
+                let end = (sent + chunk).min(image.position);
+                let ack = self.process.request(json!({"command":"prefill_chunk", "prompt":&prompt[sent..end]}))?;
+                check_position(&ack, end)?;
+                sent = end;
+            }
+            let (ready, _) = self.process.request_with_input(json!({"command":"encode_image", "width":image.width,
+                 "height":image.height}), &image.rgb)?;
+            let image_rows = image.rows();
+            if ready.get("image_rows").and_then(Value::as_u64) != Some(image_rows as u64) {
+                return Err("NPU engine reported an unexpected image length".into());
+            }
+            let image_end = sent + image_rows;
+            while sent < image_end {
+                let end = (sent + chunk).min(image_end);
+                let want = end == prompt.len();
+                let (ack, bytes) = self.process.request_with_payload(json!({"command":"prefill_image_chunk",
+                     "rows": end - sent, "want_logits":want}))?;
+                check_position(&ack, end)?;
+                if want { return self.logits_of(&bytes); }
+                sent = end;
+            }
+        }
+        while prompt.len() - sent > chunk {
+            let end = sent + chunk;
+            let ack = self.process.request(json!({"command":"prefill_chunk", "prompt":&prompt[sent..end]}))?;
+            check_position(&ack, end)?;
+            sent = end;
+        }
+        self.logits(json!({"command":"prefill_logits", "prompt":&prompt[sent..]}))
+    }
+}
+
+fn check_position(ack: &Value, position: usize) -> Result<(), String> {
+    if ack.get("position").and_then(Value::as_u64) == Some(position as u64) { Ok(()) }
+    else { Err("NPU engine acknowledged an unexpected prefill position".into()) }
 }
 
 impl Backend for NpuBackend {
@@ -1069,6 +1227,27 @@ impl Backend for NpuBackend {
     ) -> Result<(), String> {
         let drafter = self.drafter(params.speculative)?;
         self.generate_with_drafter(prompt_ids, params, on_token, drafter)
+    }
+
+    fn image_placeholder(&self) -> Option<u32> {
+        self.image_placeholder
+    }
+
+    fn generate_with_images(
+        &mut self, prompt: &[u32], images: &[crate::backend::PromptImage], params: &mut GenParams,
+        on_token: &mut dyn FnMut(crate::backend::TokenEvent<'_>) -> std::ops::ControlFlow<()>,
+    ) -> Result<(), String> {
+        if images.is_empty() { return self.generate(prompt, params, on_token); }
+        let dspark = self.wants_dspark(params);
+        let logits = self.prefill_with_images(prompt, images, params.max_tokens, dspark)?;
+        if dspark {
+            self.context = prompt.to_vec();
+            let mut drafter = crate::speculative::Bridge { max: self.draft_max };
+            let result = self.generate_speculative(prompt, params, on_token, logits, &mut drafter);
+            self.context.clear();
+            return result;
+        }
+        self.sample_logits(logits, prompt, params, on_token, false)
     }
 
     fn context_capacity(&self) -> Option<usize> {

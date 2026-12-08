@@ -101,6 +101,21 @@
         }
       }
     },
+    "inkling2": {
+      "mini": {
+        "speculative": "off",
+        "name": "Inkling-2-Mini",
+        "default_context_length": 131072,
+        "details": {
+          "family": "inkling2",
+          "parameter_size": "26B-A3.4B",
+          "quantization_level": "IQ4_NL",
+          "think": true,
+          "reasoning_efforts": {"none": "none", "minimal": "minimal", "low": "low", "medium": "medium",
+                                "high": "high", "xhigh": "xhigh"}
+        }
+      }
+    },
     "hy-memory": {
       "30b-a3b": {
         "speculative": "off",

@@ -25,6 +25,7 @@ def manifest_hash(files):
 INPUT_PATHS = ["benchmarks/reference/bridge.cpp",
                "benchmarks/reference/build.py", "phlegm-core/build.rs",
                "phlegm-core/build_bridge.rs", "phlegm-core/Cargo.toml"]
+ENGINE_SOURCE_DIRS = {"src/open_qwen36": "engine", "src/gguf": "gguf", "src/include/nlohmann": "json"}
 
 
 def kernel_root(root):
@@ -43,9 +44,10 @@ def git_state(root):
         raise RuntimeError("Cannot identify reference engine commit")
     kernels = kernel_root(root)
     paths = ["open_kernels/harness/stream_patch.hpp"]
-    paths.extend(path for path in git(kernels, "ls-files", "--", "src/open_qwen36", "src/include/nlohmann").splitlines()
+    paths.extend(path for path in git(kernels, "ls-files", "--", *ENGINE_SOURCE_DIRS).splitlines()
                  if Path(path).suffix in {".cpp", ".hpp", ".h"})
-    for base in (kernels / "src/open_qwen36", kernels / "src/include/nlohmann"):
+    for directory in ENGINE_SOURCE_DIRS:
+        base = kernels / directory
         paths.extend(path.relative_to(kernels).as_posix() for path in base.rglob("*")
                      if path.is_file() and path.suffix in {".cpp", ".hpp", ".h"})
     status = ["status", "--porcelain", "--untracked-files=all", "--"]
@@ -62,8 +64,8 @@ def engine_inputs(root, adapter):
     root = kernel_root(root)
     files = {"bridge/bridge.cpp": digest(adapter),
              "harness/stream_patch.hpp": digest(root / "open_kernels/harness/stream_patch.hpp")}
-    for base, prefix in ((root / "src/open_qwen36", "engine"),
-                         (root / "src/include/nlohmann", "json")):
+    for directory, prefix in ENGINE_SOURCE_DIRS.items():
+        base = root / directory
         for path in base.rglob("*"):
             if path.is_file() and path.suffix in {".cpp", ".hpp", ".h"}:
                 files[f"{prefix}/{path.relative_to(base).as_posix()}"] = digest(path)
@@ -130,6 +132,12 @@ def main():
     sources = [engine / name for name in (
         "core.cpp", "block_host.cpp", "pools.cpp", "manifest.cpp",
         "q4nx_file.cpp", "gguf_file.cpp", "vision/vit.cpp", "vision/prompt.cpp")]
+    if (engine / "inkling2_npu.hpp").is_file():
+        sources.extend(engine / name for name in ("inkling2_host.cpp", "inkling2_npu.cpp"))
+    if (engine / "inkling2_dspark.hpp").is_file():
+        sources.append(engine / "inkling2_dspark.cpp")
+        if (engine / "vision/inkling2_vision_npu.hpp").is_file():
+            sources.extend(engine / "vision" / name for name in ("inkling2_vision.cpp", "inkling2_vision_npu.cpp"))
     helper = kernels / "open_kernels/harness/stream_patch.hpp"
     for path in [adapter, *sources, helper, xrt_lib,
                  xrt_include / "xrt/xrt_device.h",
@@ -175,7 +183,10 @@ def main():
     commands, objects = [], []
     for source in [*sources, adapter]:
         obj = out / (source.stem + ".o")
-        extra = ["-ffp-contract=off"] if source.name == "block_host.cpp" else []
+        # GCC contracts a*b+c (intrinsics included) into FMA in C++ by default; MSVC does not. Inkling's
+        # 4-row Q8/F32 dot tiles then round differently from the 1-row tail, and verify stops matching decode.
+        no_contract = source.name == "block_host.cpp" or source.name.startswith("inkling2_")
+        extra = ["-ffp-contract=off"] if no_contract else []
         command = [*common, *extra, "-c", str(source), "-o", str(obj)]
         subprocess.run(command, check=True, cwd=out)
         commands.append(command)

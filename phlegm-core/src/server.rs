@@ -25,6 +25,8 @@
 //! concurrent handlers and one FIFO model lease; discovery stays available during generation.
 
 use crate::backend::{Backend, GenParams};
+#[path = "server_media.rs"]
+mod media;
 use crate::placeholder_tokenizer::PlaceholderTokenizer;
 use crate::reasoning_effort::{template_kwargs, Levels, TemplateVars, Thinking};
 use crate::sampler::{Penalties, Ramp, Sampler};
@@ -572,10 +574,15 @@ fn handle_chat_body(request: Request, state: &Arc<ServerState>, legacy: bool, bo
     };
     // Collect still images and video groups in placeholder order.
     let mut images = Vec::new();
+    // Without a vision config, a backend with its own image placeholder takes the images (server_media.rs).
+    let backend_media = !legacy && state.vision.is_none()
+        && req_json.get("messages").and_then(Value::as_array).is_some_and(|raw| media::has_images(raw))
+        && state.backend.lock().unwrap().image_placeholder().is_some();
     let messages: Vec<ChatMessage> = if legacy { vec![] } else {
         match req_json.get("messages").and_then(Value::as_array) {
             Some(arr) if !arr.is_empty() => {
-                match arr.iter().map(|m| parse_message(m, state.vision.as_ref(), &mut images)).collect() {
+                match arr.iter().map(|m| if backend_media { Ok(parse_message_text(m)) }
+                                         else { parse_message(m, state.vision.as_ref(), &mut images) }).collect() {
                     Ok(v) => v,
                     Err(e) => { respond_json(request, 400, &json!({"error":{"message":e,"type":"invalid_request_error"}})); return; }
                 }
@@ -760,7 +767,23 @@ fn handle_chat_body(request: Request, state: &Arc<ServerState>, legacy: bool, bo
     if constraint.is_some() {
         kwargs.insert("enable_thinking".into(), json!(false));
     }
-    let prompt = match if legacy { Ok(String::new()) } else { state.tokenizer.apply_chat_template(&messages, &kwargs) } {
+    let raw_messages = req_json.get("messages").and_then(Value::as_array).filter(|_| !legacy);
+    let multimodal = match raw_messages.filter(|raw| backend_media && media::has_images(raw)).map(|raw| {
+        let placeholder = state.backend.lock().unwrap().image_placeholder()
+            .ok_or("this model does not accept images")?;
+        let (contents, images) = media::parse(raw, messages.len() - raw.len())?;
+        Ok::<_, String>((placeholder, contents, images))
+    }).transpose() {
+        Ok(media) => media,
+        Err(e) => { respond_json(request, 400, &json!({"error":{"message":e,"type":"invalid_request_error"}})); return; }
+    };
+    let prompt = match if legacy { Ok(String::new()) }
+        else if let Some((_, contents, _)) = &multimodal {
+            match &state.tokenizer {
+                ServerTokenizer::Real(t) => t.render_chat_with_contents(&messages, contents, true, &kwargs),
+                _ => Err("image input requires the model tokenizer".into()),
+            }
+        } else { state.tokenizer.apply_chat_template(&messages, &kwargs) } {
         Ok(p) => p,
         Err(e) => {
             respond_json(
@@ -787,6 +810,14 @@ fn handle_chat_body(request: Request, state: &Arc<ServerState>, legacy: bool, bo
         }
         Some(Err(e)) => { respond_json(request, 400, &json!({"error":{"message":e,"type":"invalid_request_error"}})); return; }
     };
+    // A backend that takes images itself (Inkling 2) gets each image's placeholder run and its pixels.
+    let (prompt_ids, media_images) = if let Some((placeholder, _, mut media_images)) = multimodal {
+        match media::expand(&prompt_ids, placeholder, &mut media_images) {
+            Ok(ids) => (ids, media_images),
+            Err(e) => { respond_json(request, 400, &json!({"error":{"message":e,"type":"invalid_request_error"}})); return; }
+        }
+    } else { (prompt_ids, Vec::new()) };
+    let reuse_mark = if media_images.is_empty() { reuse_mark } else { None };
     let max_tokens = match output_budget(
         requested_max_tokens,
         &state.cfg,
@@ -843,7 +874,7 @@ fn handle_chat_body(request: Request, state: &Arc<ServerState>, legacy: bool, bo
         images,
     };
 
-    generation::respond(request, state, prompt_ids, params, model, reasoning,
+    generation::respond(request, state, prompt_ids, media_images, params, model, reasoning,
         tool_format.map(|f| (f, tools)), options);
 }
 
@@ -873,6 +904,21 @@ fn parse_message(
         content,
         extra,
     })
+}
+
+/// A message's text parts only; the images go to the backend through server_media.rs.
+fn parse_message_text(m: &Value) -> ChatMessage {
+    let role = m.get("role").and_then(Value::as_str).unwrap_or("user").to_string();
+    let content = match m.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(""),
+        _ => String::new(),
+    };
+    let extra = m
+        .as_object()
+        .map(|o| o.iter().filter(|(k, _)| !matches!(k.as_str(), "role" | "content")).map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    ChatMessage { role, content, extra }
 }
 
 /// Parse calls before splitting reasoning: harmony's recipient lives in the header, not its final channel.
