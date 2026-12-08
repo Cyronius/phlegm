@@ -369,11 +369,17 @@ impl Process {
         self.receive_with_payload().map(|(value, _)| value)
     }
 
+    /// The timeout bounds silence: a `{"progress":true}` line from a long prefill restarts it.
     fn receive_with_payload(&mut self) -> Result<(Value, Vec<u8>), String> {
-        let (value, payload) = self
-            .replies
-            .recv_timeout(self.timeout)
-            .map_err(|e| format!("reference bridge reply failed or timed out: {e}"))??;
+        let (value, payload) = loop {
+            let (value, payload) = self
+                .replies
+                .recv_timeout(self.timeout)
+                .map_err(|e| format!("reference bridge reply failed or timed out: {e}"))??;
+            if value.get("progress").and_then(Value::as_bool) != Some(true) {
+                break (value, payload);
+            }
+        };
         if value.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(value
                 .get("error")
@@ -802,6 +808,8 @@ pub struct NpuBackend {
     verify_width: usize,
     /// (min_rows, max_rows) of the bridge's long verify passes for lookup drafts.
     long_verify: Option<(usize, usize)>,
+    /// Widths of the bridge's verify passes, ascending, when it has more than one; the last is verify_width.
+    verify_widths: Vec<usize>,
     draft_max: usize,
     dspark: bool,
     process: Process,
@@ -922,7 +930,7 @@ impl NpuBackend {
         let hello = process.request(json!({"command":"init", "model_dir":options.model_dir,
             "kernel_dir":options.kernel_dir, "max_ctx":options.context_capacity,
             "dispatch_timeout_ms":options.dispatch_timeout_ms, "prefill_route":options.prefill_route,
-            "prefill_mode":options.prefill_mode, "speculative":options.speculative}))?;
+            "prefill_mode":options.prefill_mode, "speculative":options.speculative, "progress":true}))?;
         if options.turbo {
             turbo::validate_loaded_route(hello.get("prefill_route").and_then(Value::as_str))?;
         }
@@ -964,11 +972,19 @@ impl NpuBackend {
             .then(|| Some((hello["long_verify"]["min_rows"].as_u64()?, hello["long_verify"]["max_rows"].as_u64()?)))
             .flatten()
             .map(|(min, max)| (min as usize, max.min(256) as usize))
-            .filter(|&(min, max)| min >= 2 && min <= max && max > verify_width
+            .filter(|&(min, max)| min >= 2 && min <= max && max >= verify_width
                 && (max * real_vocab * 4) as u64 <= MAX_LOGIT_BYTES);
+        let verify_widths: Vec<usize> = (process.protocol == 2 && !dspark && draft_max == 0 && long_verify.is_none())
+            .then(|| hello["verify_widths"].as_array().cloned())
+            .flatten()
+            .map(|a| a.iter().filter_map(Value::as_u64).map(|w| w as usize).collect())
+            .filter(|w: &Vec<usize>| w.len() > 1 && w.windows(2).all(|p| p[0] < p[1]) && w[0] >= 2
+                && w.last() == Some(&verify_width))
+            .unwrap_or_default();
         Ok(Self {
             verify_width,
             long_verify,
+            verify_widths,
             draft_max,
             dspark,
             process,
@@ -1267,6 +1283,40 @@ impl Backend for NpuBackend {
 mod generation_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// Progress lines restart the reply timeout; silence past it still fails.
+    #[test]
+    fn progress_lines_extend_the_reply_timeout() {
+        let dir = std::env::temp_dir().join(format!("phlegm-progress-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bridge = dir.join("fake-bridge");
+        fs::write(
+            &bridge,
+            r#"#!/usr/bin/env python3
+import json, sys, time
+print(json.dumps({'ok': True, 'protocol': 1, 'engine': 'openflowlm-cpp-reference'}), flush=True)
+for line in sys.stdin:
+    r = json.loads(line)
+    if r['command'] == 'busy':
+        for i in range(4):
+            time.sleep(0.4)
+            print(json.dumps({'progress': True, 'position': i}), flush=True)
+    else:
+        time.sleep(1.5)
+    print(json.dumps({'ok': True, 'command': r['command']}), flush=True)
+"#,
+        )
+        .unwrap();
+        let mut mode = fs::metadata(&bridge).unwrap().permissions();
+        mode.set_mode(0o700);
+        fs::set_permissions(&bridge, mode).unwrap();
+        let mut process = Process::spawn(&bridge, 1, Duration::from_secs(1)).unwrap();
+        let reply = process.request(json!({"command":"busy"})).unwrap();
+        assert_eq!(reply["command"], "busy");
+        assert!(process.request(json!({"command":"silent"})).unwrap_err().contains("timed out"));
+        drop(process);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn resident_bridge_resets_and_stops_across_requests() {

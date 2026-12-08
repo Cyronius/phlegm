@@ -2,7 +2,7 @@
 use super::*;
 use crate::backend::TokenEvent;
 use crate::speculative::{
-    Bridge, Draft, DraftPolicy, Drafter, LongLookup, LongPolicy, Lookup, SpeculativeMode,
+    snap_rows, Bridge, Draft, DraftPolicy, Drafter, LongLookup, LongPolicy, Lookup, SpeculativeMode,
 };
 use std::ops::ControlFlow;
 
@@ -26,6 +26,11 @@ impl NpuBackend {
                 max: self.draft_max,
             }))),
             _ if self.long_verify.is_some() => Ok(Some(Box::new(LongLookup))),
+            // several pass widths: send only matched tokens, so a short draft runs a narrow pass
+            _ if !self.verify_widths.is_empty() => Ok(Some(Box::new(Lookup {
+                pad: false,
+                ..Lookup::default()
+            }))),
             _ => Ok(Some(Box::new(Lookup::default()))),
         }
     }
@@ -88,6 +93,12 @@ impl NpuBackend {
             }
             if tokens.len() - 1 < policy.min_draft() {
                 tokens.truncate(1);
+            }
+            // A pass costs about the same per row at full acceptance whether it is cut down or padded up,
+            // and less when a draft is rejected, so a draft between widths is cut (PHLEGM_VERIFY_SNAP=up pads).
+            if bridge_drafts == 0 {
+                let down = std::env::var("PHLEGM_VERIFY_SNAP").as_deref() != Ok("up");
+                tokens.truncate(snap_rows(&self.verify_widths, tokens.len(), down));
             }
             // Take before *every* mutating command. A failed/invalid reply must
             // never leave a reusable prefix or mark pointing at uncertain state.

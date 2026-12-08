@@ -763,13 +763,16 @@ mod tests {
     }
 
     #[test]
-    fn speculation_is_off_everywhere_until_explicitly_selected() {
+    fn speculation_is_off_except_gated_registry_entries() {
         use crate::speculative::SpeculativeMode;
         let cfg = Config::with_user(json!({}), PathBuf::new());
         assert_eq!(cfg.resolve_with(None, None, &HashMap::new(), &no_env).unwrap().speculative().unwrap(), SpeculativeMode::Off);
+        // Lookup is on only where its exactness and serving gates passed (SERVER-SPECULATIVE).
+        let gated = ["qwen3.5:4b", "qwen3.5:9b"];
         for (tag, entry) in cfg.tags() {
-            assert_eq!(entry["speculative"], "off", "{tag}");
-            assert_eq!(cfg.resolve_with(Some(&tag), None, &HashMap::new(), &no_env).unwrap().speculative().unwrap(), SpeculativeMode::Off);
+            let want = if gated.contains(&tag.as_str()) { "lookup" } else { "off" };
+            assert_eq!(entry["speculative"], want, "{tag}");
+            assert_eq!(cfg.resolve_with(Some(&tag), None, &HashMap::new(), &no_env).unwrap().speculative().unwrap(), want.parse().unwrap());
         }
         let user = Config::with_user(json!({"defaults":{"speculative":"lookup"}}), PathBuf::new());
         assert_eq!(user.resolve_with(None, None, &HashMap::new(), &no_env).unwrap().speculative().unwrap(), SpeculativeMode::Lookup);

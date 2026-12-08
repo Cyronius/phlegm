@@ -24,6 +24,32 @@
         }
       }
     },
+    "qwen3.5": {
+      "4b": {
+        "speculative": "lookup",
+        "name": "Qwen3.5-4B-GGUF",
+        "default_context_length": 32768,
+        "details": {
+          "family": "qwen3.5",
+          "parameter_size": "4B",
+          "quantization_level": "Q4_K_S",
+          "think": true
+        },
+        "sampling": {"temperature": 0.6, "top_k": 20, "top_p": 0.95}
+      },
+      "9b": {
+        "speculative": "lookup",
+        "name": "Qwen3.5-9B-GGUF",
+        "default_context_length": 32768,
+        "details": {
+          "family": "qwen3.5",
+          "parameter_size": "9B",
+          "quantization_level": "Q4_K_S",
+          "think": true
+        },
+        "sampling": {"temperature": 0.6, "top_k": 20, "top_p": 0.95}
+      }
+    },
     "clover": {
       "35b-a3b-q4pure": {
         "speculative": "off",

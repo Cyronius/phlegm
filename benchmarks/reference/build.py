@@ -138,6 +138,8 @@ def main():
         sources.append(engine / "inkling2_dspark.cpp")
         if (engine / "vision/inkling2_vision_npu.hpp").is_file():
             sources.extend(engine / "vision" / name for name in ("inkling2_vision.cpp", "inkling2_vision_npu.cpp"))
+    if (engine / "dflash2.hpp").is_file():
+        sources.extend(engine / name for name in ("dflash2.cpp", "dflash2_host.cpp", "dflash2_pack.cpp"))
     helper = kernels / "open_kernels/harness/stream_patch.hpp"
     for path in [adapter, *sources, helper, xrt_lib,
                  xrt_include / "xrt/xrt_device.h",

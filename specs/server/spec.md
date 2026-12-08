@@ -195,6 +195,13 @@ no resident model, and does not prevent a later load. A stream already running i
 never canceled by another model request. Client disconnects follow the existing
 generation behavior; the lease remains held until its handler actually returns.
 
+`--timeout SECONDS` (default 600) bounds how long the NPU bridge may stay silent, not how long
+a request may take (since 2026-12-07). The bridge sends a `{"progress":true}` line at most every
+20 s during a long prefill, and each one restarts the timer, so a 262,144-token prompt needs no
+override while a hung bridge still fails after the timeout. A layer-major prompt longer than
+16,384 tokens is prefilled in 16,384-token pieces so the bridge can report between them; benchmark
+runs do not ask for progress and keep the single-pass prefill.
+
 `--queue-timeout SECONDS` defaults to 600, measured from entry to the model queue
 after reading the bounded request body. Timed-out waiters leave the queue. It
 does not cancel another request's load or generation, nor bound the selected
@@ -672,7 +679,17 @@ order. Usage showed 90 prompt tokens for each still and 173 for each video reque
 `phlegm run` and `phlegm serve` accept `--speculative off|auto|lookup|mtp`.
 The per-model `speculative` registry field, settings overlay and
 `PHLEGM_SPECULATIVE` follow SERVER-SETTINGS precedence. The built-in default
-and every shipped registry entry are `off`. No hardware speed or exactness
+and every shipped registry entry are `off`, except `qwen3.5:4b` and
+`qwen3.5:9b`, which ship `lookup` (open-kernels qwen-dense production bar,
+2026-12-07: greedy output identical to plain decode on the NPU on two prompts
+per model, decode equal or slightly faster). A bridge model with recurrent
+layers advertises `verify_width` only when its kernel set carries the engine's
+verify pass; drafts then run in that fixed-width pass and accepted rows are
+kept with the engine's commit, since a recurrent state cannot seek back. When the kernel set carries passes
+of several widths, the bridge also advertises `verify_widths` (ascending, the last equal to
+`verify_width`) and runs the narrowest pass that holds a cycle's rows; lookup then sends only matched
+tokens, unpadded, and cuts a draft that fills no pass to the widest pass it fills
+(`PHLEGM_VERIFY_SNAP=up` sends it whole, padded by the bridge). No hardware speed or exactness
 claim is established by the Rust fake-bridge checks below; default-on requires
 the model/method's numerical, serving and paired performance gates.
 
