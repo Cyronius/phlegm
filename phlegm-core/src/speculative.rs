@@ -10,6 +10,7 @@ pub enum SpeculativeMode {
     Auto,
     Lookup,
     Mtp,
+    Dflash2,
 }
 
 impl std::str::FromStr for SpeculativeMode {
@@ -20,7 +21,8 @@ impl std::str::FromStr for SpeculativeMode {
             "auto" => Ok(Self::Auto),
             "lookup" => Ok(Self::Lookup),
             "mtp" => Ok(Self::Mtp),
-            _ => Err("speculative must be off, auto, lookup or mtp".into()),
+            "dflash2" => Ok(Self::Dflash2),
+            _ => Err("speculative must be off, auto, lookup, mtp or dflash2".into()),
         }
     }
 }
@@ -48,6 +50,8 @@ impl Drafter for NoneDrafter {
 
 pub struct Bridge {
     pub max: usize,
+    /// DFlash 2 drafts on every cycle: its policy never backs off on cost (SERVER-SPEC-COST).
+    pub always: bool,
 }
 impl Drafter for Bridge {
     fn draft(&mut self, _: &[u32], max: usize) -> Draft {
@@ -55,7 +59,7 @@ impl Drafter for Bridge {
     }
     // A model draft's miss says little about the next draft, unlike a lookup miss.
     fn policy(&self, width: usize) -> SpecPolicy {
-        SpecPolicy::for_model_drafts(width)
+        SpecPolicy { cost_exempt: self.always, ..SpecPolicy::for_model_drafts(width) }
     }
 }
 
@@ -179,6 +183,7 @@ pub struct SpecPolicy {
     draft_tokens: f64,
     plain_ms: Option<f64>,
     drafted_cycles: usize,
+    cost_exempt: bool,
 }
 impl SpecPolicy {
     pub fn new(width: usize) -> Self {
@@ -193,12 +198,16 @@ impl SpecPolicy {
             draft_tokens: 0.0,
             plain_ms: None,
             drafted_cycles: 0,
+            cost_exempt: false,
         }
     }
     /// Plain steps to run before drafting is tried again once it measured slower than plain decode.
     const PROBE_AFTER: usize = 16;
     /// A cycle's wall time: `drafted` draft rows, `emitted` tokens it produced (SERVER-SPEC-COST).
     fn cost_observe(&mut self, drafted: usize, emitted: usize, ms: f64) {
+        if self.cost_exempt {
+            return;
+        }
         let ema = |old: Option<f64>, x: f64| Some(old.map_or(x, |o| 0.8 * o + 0.2 * x));
         if drafted == 0 {
             self.plain_ms = ema(self.plain_ms, ms);
@@ -400,6 +409,25 @@ mod tests {
             assert_eq!(q.max_draft(100, 100), 1);
             q.observe_time(1, 2, 120.0);
         }
+    }
+
+    #[test]
+    fn dflash2_drafts_even_when_a_drafted_cycle_costs_more_than_its_tokens() {
+        let mut p = Bridge { max: 15, always: true }.policy(16);
+        p.observe_time(0, 1, 73.0);
+        for _ in 0..40 {
+            assert_eq!(p.max_draft(100, 100), 15);
+            p.observe_time(15, 16, 5000.0);
+            p.observe(15, 15);
+        }
+        let mut q = Bridge { max: 15, always: false }.policy(16);
+        q.observe_time(0, 1, 73.0);
+        for _ in 0..4 {
+            assert_eq!(q.max_draft(100, 100), 15);
+            q.observe_time(15, 16, 5000.0);
+            q.observe(15, 15);
+        }
+        assert_eq!(q.max_draft(100, 100), 0, "other model drafts still back off");
     }
 
     #[test]

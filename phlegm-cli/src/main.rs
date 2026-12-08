@@ -35,7 +35,7 @@ commands:
 
 run and serve take the model's settings (phlegm config show --model-dir DIR), each overridable by its flag:
   --max-ctx N  --prefill-route auto|block|sequential  --prefill-mode fast|lean  --think true|false
-  --speculative off|auto|lookup|mtp
+  --speculative off|auto|lookup|mtp|dflash2
   --reasoning-effort default|none|minimal|low|medium|high|xhigh
   --temperature T  --top-k K  --top-p P  --repetition-penalty R  --max-tokens N
   --presence-penalty P  --frequency-penalty F  --repetition-penalty-scope context|response

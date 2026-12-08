@@ -823,7 +823,7 @@ int main() {
                 config.verbose = false;
                 // an older phlegm sends no mode: load whatever the kernels and GGUF allow
                 const std::string spec = request.value("speculative", std::string("auto"));
-                if (spec != "off" && spec != "lookup" && spec != "mtp" && spec != "auto")
+                if (spec != "off" && spec != "lookup" && spec != "mtp" && spec != "auto" && spec != "dflash2")
                     throw std::runtime_error("unknown speculative mode " + spec);
                 config.verify = spec != "off";
                 config.mtp = spec == "mtp" || spec == "auto";
@@ -863,7 +863,7 @@ int main() {
                 core->set_decode_route("npu");
                 core->load_weights();
 #ifdef PHLEGM_DFLASH2
-                if (want_draft && (spec == "auto" || spec == "mtp") && core->verify_rows() >= 2)
+                if (want_draft && (spec == "auto" || spec == "dflash2") && core->verify_rows() >= 2)
                     drafter = std::make_unique<Drafter>(*core, (draft_dir / "drafter.gguf").string(),
                                                         (draft_dir / "kernels").string(), (md / "model.gguf").string(), false);
 #else

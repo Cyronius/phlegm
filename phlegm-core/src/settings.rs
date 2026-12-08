@@ -778,7 +778,7 @@ mod tests {
         assert_eq!(user.resolve_with(None, None, &HashMap::new(), &no_env).unwrap().speculative().unwrap(), SpeculativeMode::Lookup);
         let env = |key: &str| (key == "PHLEGM_SPECULATIVE").then(|| "auto".into());
         assert_eq!(user.resolve_with(None, None, &HashMap::new(), &env).unwrap().speculative().unwrap(), SpeculativeMode::Auto);
-        for mode in ["off", "auto", "lookup", "mtp"] {
+        for mode in ["off", "auto", "lookup", "mtp", "dflash2"] {
             let cli = HashMap::from([("--speculative".into(), mode.into())]);
             assert_eq!(user.resolve_with(None, None, &cli, &env).unwrap().speculative().unwrap(), mode.parse().unwrap());
         }

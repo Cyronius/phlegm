@@ -812,6 +812,7 @@ pub struct NpuBackend {
     verify_widths: Vec<usize>,
     draft_max: usize,
     dspark: bool,
+    dflash2: bool,
     process: Process,
     context_capacity: usize,
     real_vocab: usize,
@@ -962,7 +963,8 @@ impl NpuBackend {
         let verify_width = if process.protocol == 2 {
             hello["verify_width"].as_u64().unwrap_or(0).min(verify_limit) as usize
         } else { 0 };
-        let draft_max = if dspark || hello["draft"]["method"] == "mtp" {
+        let dflash2 = process.protocol == 2 && hello["draft"]["method"] == "dflash2";
+        let draft_max = if dspark || dflash2 || hello["draft"]["method"] == "mtp" {
             hello["draft"]["max"].as_u64().unwrap_or(0).min((verify_width.saturating_sub(1)) as u64) as usize
         } else { 0 };
         if dspark && (draft_max == 0 || recurrent.is_some()) {
@@ -987,6 +989,7 @@ impl NpuBackend {
             verify_widths,
             draft_max,
             dspark,
+            dflash2,
             process,
             context_capacity,
             real_vocab,
@@ -1258,7 +1261,7 @@ impl Backend for NpuBackend {
         let logits = self.prefill_with_images(prompt, images, params.max_tokens, dspark)?;
         if dspark {
             self.context = prompt.to_vec();
-            let mut drafter = crate::speculative::Bridge { max: self.draft_max };
+            let mut drafter = crate::speculative::Bridge { max: self.draft_max, always: false };
             let result = self.generate_speculative(prompt, params, on_token, logits, &mut drafter);
             self.context.clear();
             return result;
