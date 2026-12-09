@@ -693,6 +693,12 @@ score with the CPU reference (four-task nDCG@10 33.81 against 33.85).
 
 Source: [design README](open-kernels/open_kernels/designs/trit_embed/README.md).
 
+### BERT embeddings and Whisper transcription
+
+Phlegm v0.1.3 integrates the resident NPUE embedding backend and Whisper Turbo
+worker adapter. The model list links the worker builds, model and kernel assets,
+and platform-specific validation. [Model support](MODELS.md)
+
 ## 6. Keep the C++ engine and Rust application
 
 The C++ engine stays in `src/open_qwen36/`, with upstream paths preserved.

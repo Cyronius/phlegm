@@ -1,6 +1,6 @@
 # Phlegm model support
 
-Phlegm runs models on AMD Ryzen AI XDNA2 NPUs. Phlegm v0.1.2 uses [Open Kernels v0.1.1](https://github.com/Cyronius/open-kernels/releases/tag/v0.1.1). Each model needs compatible local weights and a matching kernel bundle. See the [bridge build and run instructions](benchmarks/reference/README.md) for text models and the [image server instructions](specs/server/spec.md#server-model-switching-one-server-for-chat-images-and-embeddings-u7) for configuring image models.
+Phlegm runs models on AMD Ryzen AI XDNA2 NPUs. Phlegm v0.1.3 uses [Open Kernels v0.1.2](https://github.com/Cyronius/open-kernels/releases/tag/v0.1.2). Each model needs compatible local weights and a matching kernel bundle. See the [bridge build and run instructions](benchmarks/reference/README.md) for text models and the [image server instructions](specs/server/spec.md#server-model-switching-one-server-for-chat-images-and-embeddings-u7) for configuring image models.
 
 ## Recommended models
 
@@ -18,7 +18,7 @@ Start with these model and weight combinations. The notes describe the routes ve
 | Ternary Bonsai 2 and 2.5 27B | PrismML PQ2_0 GGUF. Text generation. Both use the same kernel set and can use the Bonsai 2 DFlash 2 drafter. |
 | FLUX.2 [klein] 4B distilled | Q8_0 GGUF transformer with the matching text encoder, VAE and tokenizer. Image generation and single-image editing at 512 and 1024 with matching kernel bundles. |
 
-Model-by-model kernel coverage, benchmarks and known gaps are tracked in the [Open Kernels recommended-models tracker](https://github.com/Cyronius/open-kernels/blob/v0.1.1/RECOMMENDED_MODELS.md).
+Model-by-model kernel coverage, benchmarks and known gaps are tracked in the [Open Kernels recommended-models tracker](https://github.com/Cyronius/open-kernels/blob/v0.1.2/RECOMMENDED_MODELS.md).
 
 ## Supported models
 
@@ -56,4 +56,8 @@ Image coverage and limits are recorded in the [native image model notes](PLAN.md
 
 - **Trit Embed 3L** through `phlegm serve --embed-model` with its packed model, tokenizer and NPU bundle. [Embedding server instructions](specs/server/spec.md#server-embeddings-trit-embeddings)
 
-BERT embeddings and Whisper v3 Turbo have passed development validation on separate Phlegm branches. Phlegm v0.1.2 ships the Trit embedding route above. The [BERT worker](https://github.com/Cyronius/phlegm/tree/feat/bert-embedding-serve) and [Whisper transcription route](https://github.com/Cyronius/phlegm/tree/feat/whisper-production-bar) are still on their development branches.
+- **BERT-family embeddings** through `phlegm serve --embed-model` and `phlegm bench embed`. The native NPUE route covers all-MiniLM-L6-v2, BGE small/base/large en-v1.5, Nomic Embed Text v1.5 and GTE Multilingual Base. Use the matching Q8_0 GGUF or prepared NPUE pack and kernel design. The documented native worker build uses an x64 MSVC shell and XRT. [BERT setup and hardware evidence](https://github.com/Cyronius/open-kernels/blob/v0.1.2/specs/open-engine/bert-embeddings-production-bar.md)
+
+### Speech transcription
+
+- **Whisper large-v3-turbo** through `phlegm run`, `phlegm serve` and `phlegm bench transcribe`. Use a compatible GGUF model directory, the matching Open Kernels worker and kernel bundle, and FFmpeg. The HTTP route supports text, JSON, SRT, WebVTT and verbose JSON with optional word timings. [Whisper build and run instructions](https://github.com/Cyronius/open-kernels/blob/v0.1.2/specs/open-engine/whisper-v3-turbo.md#run-serve-and-benchmark)
