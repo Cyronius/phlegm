@@ -14,7 +14,7 @@ fn invalid(request: Request, status: u16, msg: &str) {
 fn parse_input(value: Option<&Value>) -> Result<EmbeddingInput, &'static str> {
     let input = value.ok_or("input is required")?;
     let ids = |a: &[Value]| -> Option<Vec<u32>> {
-        if a.is_empty() || a.len() > 128 {
+        if a.is_empty() {
             return None;
         }
         a.iter()
@@ -23,15 +23,17 @@ fn parse_input(value: Option<&Value>) -> Result<EmbeddingInput, &'static str> {
     };
     match input {
         Value::String(s) => Ok(EmbeddingInput::Texts(vec![s.clone()])),
-        Value::Array(a) if !a.is_empty() && a.len() <= 2048 => {
-            if a.iter().all(Value::is_string) {
-                Ok(EmbeddingInput::Texts(
-                    a.iter().map(|v| v.as_str().unwrap().to_owned()).collect(),
-                ))
-            } else if a.iter().all(Value::is_number) {
+        Value::Array(a) if !a.is_empty() => {
+            if a.iter().all(Value::is_number) {
                 Ok(EmbeddingInput::TokenIds(vec![
                     ids(a).ok_or("invalid token sequence")?
                 ]))
+            } else if a.len() > 2048 {
+                Err("input must contain at most 2048 sequences")
+            } else if a.iter().all(Value::is_string) {
+                Ok(EmbeddingInput::Texts(
+                    a.iter().map(|v| v.as_str().unwrap().to_owned()).collect(),
+                ))
             } else if a.iter().all(Value::is_array) {
                 let rows = a
                     .iter()
@@ -43,6 +45,26 @@ fn parse_input(value: Option<&Value>) -> Result<EmbeddingInput, &'static str> {
             }
         }
         _ => Err("input must be a string or a non-empty array of at most 2048 inputs"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_sequence_length_is_enforced_by_the_embedding_backend() {
+        let ids = vec![42_u32; 8192];
+        assert_eq!(
+            parse_input(Some(&json!(ids))),
+            Ok(EmbeddingInput::TokenIds(vec![ids.clone()]))
+        );
+        assert_eq!(
+            parse_input(Some(&json!([ids, vec![42]]))),
+            Ok(EmbeddingInput::TokenIds(vec![ids, vec![42]]))
+        );
+        assert!(parse_input(Some(&json!([[1], [-1]]))).is_err());
+        assert!(parse_input(Some(&json!(vec!["text"; 2049]))).is_err());
     }
 }
 
@@ -74,24 +96,39 @@ pub(super) fn handle_body(request: Request, state: &ServerState, body: &[u8]) {
     if Some(model) != state.embedding_model.as_deref() {
         return invalid(request, 404, "embedding model not found");
     }
-    if req.get("dimensions").is_some_and(|v| !v.is_null()) {
-        return invalid(
-            request,
-            400,
-            "this embedding model does not support dimensions",
-        );
-    }
+    let dimensions = match req.get("dimensions") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) if n > 0 => Some(n),
+            _ => return invalid(request, 400, "dimensions must be a positive integer"),
+        },
+    };
+    let prompt_name = match req.get("prompt_name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.as_str()),
+        _ => return invalid(request, 400, "prompt_name must be a string"),
+    };
     let format = match req.get("encoding_format") {
         None | Some(Value::Null) => "float",
         Some(Value::String(s)) if s == "float" || s == "base64" => s.as_str(),
         _ => return invalid(request, 400, "encoding_format must be float or base64"),
+    };
+    let return_sparse = match req.get("return_sparse") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return invalid(request, 400, "return_sparse must be a boolean"),
     };
     let input = match parse_input(req.get("input")) {
         Ok(v) => v,
         Err(e) => return invalid(request, 400, e),
     };
     let count = input.len();
-    let output = match embedder.lock().unwrap().embed(input) {
+    let output = match embedder.lock().unwrap().embed_with_options(
+        input,
+        prompt_name,
+        dimensions,
+        return_sparse,
+    ) {
         Ok(v) => v,
         Err(EmbeddingError::Invalid(e)) => return invalid(request, 400, &e),
         Err(EmbeddingError::Backend(e)) => {
@@ -103,6 +140,7 @@ pub(super) fn handle_body(request: Request, state: &ServerState, body: &[u8]) {
         }
     };
     if output.vectors.len() != count
+        || (return_sparse && output.sparse_vectors.as_ref().map(Vec::len) != Some(count))
         || output
             .vectors
             .iter()
@@ -125,7 +163,11 @@ pub(super) fn handle_body(request: Request, state: &ServerState, body: &[u8]) {
             } else {
                 json!(vector)
             };
-            json!({"object": "embedding", "index": index, "embedding": embedding})
+            let mut item = json!({"object": "embedding", "index": index, "embedding": embedding});
+            if return_sparse {
+                item["sparse_embedding"] = json!(output.sparse_vectors.as_ref().unwrap()[index]);
+            }
+            item
         })
         .collect();
     respond_json(
