@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 mod bench;
+mod asr;
 mod embedding_pack;
 mod multi_model;
 
@@ -19,6 +20,7 @@ const USAGE: &str = "usage: phlegm <command>
 
 commands:
   run --model-dir DIR [--kernels DIR] [--bridge EXE] --prompt TEXT [--image FILE ...] [--max-tokens N (0 or -1: until the context is full)] [--seed N] [--turbo]
+  run --asr-model DIR --audio FILE [--kernels DIR] [--asr-worker EXE] [--language CODE] [--prompt TEXT]
   serve [--models-dir DIR] [--image-config JSON[,JSON...]] [--keep-alive SECONDS|-1] [--queue-timeout SECONDS]
   serve --model-dir DIR [--kernels DIR] [--bridge EXE] [--turbo] [--host 127.0.0.1] [--port 52625]
   serve --embed-model DIR [--embed-python PYTHON] [--embed-source DIR] [--embed-model-name NAME]
@@ -27,6 +29,7 @@ commands:
     [--embed-mid-design DIR[;DIR...] [--embed-mid-attention DIR[;DIR...]]]
     GGUF input uses --embed-packer EXE --embed-gguf-sha256 HASH
     [--embed-pack-cache DIR] [--embed-pack-script FILE] [--embed-python PYTHON]
+  serve --asr-model DIR [--asr-model-name NAME] [--kernels DIR] [--asr-worker EXE]
   serve --mock [--host H] [--port N]
   every serve: [--api-key KEY] [--allowed-origins ORIGINS]   (--host / --port override PHLEGM_HOST / PHLEGM_PORT)
   config show [--model-dir DIR | --config-model TAG] [--json]   the settings in effect, and where each comes from
@@ -37,6 +40,7 @@ commands:
         [--projected-conditioning FILE]   experimental FLUX.2 klein conditioning input
   serve-images --config JSON [--host 127.0.0.1] [--port 52626]
   bench     benchmark protocol, machine metadata, and result validation
+  bench transcribe --asr-model DIR --audio FILE [--runs N] [--kernels DIR] [--asr-worker EXE] [--prompt TEXT]
   version   print the version
 
 run and serve take the model's settings (phlegm config show --model-dir DIR), each overridable by its flag:
@@ -158,6 +162,10 @@ fn image_parts(paths: &[String], prompt: &str) -> Result<serde_json::Value, Stri
 fn run(args: &[String]) -> Result<(), String> {
     let (args, image_paths) = take_images(args)?;
     let mut opts = flags(&args)?;
+    if opts.contains_key("--asr-model") {
+        if !image_paths.is_empty() { return Err("--image is not a transcription option".into()); }
+        return asr::run(&opts);
+    }
     // -1 (llama.cpp's spelling) and 0 both mean until a stop token or the end of the context.
     if opts.get("--max-tokens").is_some_and(|v| v == "-1") {
         opts.insert("--max-tokens".into(), "0".into());
@@ -271,6 +279,9 @@ fn serve(args: &[String]) -> Result<(), String> {
     }
     if let Some(port) = opts.get("--port") {
         cfg.port = port.parse().map_err(|_| "invalid --port".to_string())?;
+    }
+    if opts.contains_key("--asr-model") {
+        return asr::serve(&opts, cfg);
     }
     if let Some(dir) = opts.get("--embed-model") {
         if ["--mock", "--model-dir", "--kernels", "--bridge", "--turbo", "--models-dir", "--image-config", "--keep-alive", "--queue-timeout"].iter().any(|k| opts.contains_key(*k)) {
@@ -512,6 +523,9 @@ fn serve_images(args: &[String]) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
+        Some("bench") if args.get(1).is_some_and(|op| op == "transcribe") => {
+            flags(&args[2..]).and_then(|opts| asr::bench(&opts))
+        }
         Some("bench") => bench::command(&args[1..]),
         Some("run") => run(&args[1..]),
         Some("serve") => serve(&args[1..]),

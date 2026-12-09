@@ -10,6 +10,7 @@ npu = []
 
 [dependencies]
 base64 = "0.13.1"
+flate2 = "1.1"
 # Chat image input (SERVER-IMAGE-INPUT); renamed: `crate::image` is image generation.
 img = { package = "image", version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 png = "0.17.16"

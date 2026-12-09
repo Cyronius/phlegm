@@ -1055,7 +1055,7 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 }
 
 /// `multipart/form-data` fields as (name, has filename, bytes).
-fn multipart(content_type: &str, body: &[u8]) -> Result<Vec<(String, bool, Vec<u8>)>, String> {
+pub(crate) fn multipart(content_type: &str, body: &[u8]) -> Result<Vec<(String, bool, Vec<u8>)>, String> {
     let boundary = content_type.split(';').map(str::trim)
         .find_map(|p| p.strip_prefix("boundary="))
         .map(|b| b.trim_matches('"'))

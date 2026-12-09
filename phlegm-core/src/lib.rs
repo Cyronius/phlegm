@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod asr;
 pub mod embeddings;
 pub mod bench;
 pub mod bridge_resolver;

@@ -2880,6 +2880,7 @@ name = "phlegm-core"
 version = "0.1.2"
 dependencies = [
  "base64 0.13.1",
+ "flate2",
  "image",
  "minijinja",
  "minijinja-contrib",
